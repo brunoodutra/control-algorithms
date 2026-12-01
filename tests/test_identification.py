@@ -9,11 +9,20 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import scipy.linalg
+import scipy.signal
 import scipy.signal as sig
+import scipy.stats
 
 from control_algorithms import identification as ident
-from control_algorithms.plants import electronic_board_mimo, servo_motor_raj
+from control_algorithms.plants import (
+    TransferFunctionPlant,
+    armax_pulse_test_plant,
+    electronic_board_mimo,
+    servo_motor_raj,
+    servo_motor_rajg,
+)
 from control_algorithms.utils import (
+    autocorrelation,
     d2c_zoh_tf,
     prbs,
     random_binary,
@@ -252,3 +261,113 @@ def test_rls_zero_padded_regressor_and_validation() -> None:
         ident.rls_forgetting(y, u, 2, [2], lam=1.0)
     with pytest.raises(ValueError):
         ident.rls_update(np.zeros(2), np.eye(2), np.ones(2), 0.0, lam=0.0)
+
+
+# ===========================================================================
+# 3. Extended recursive least squares for ARMAX models  (replicates extended_rls_armax.ipynb Section 6)
+# ===========================================================================
+def _erls_true_theta(plant: TransferFunctionPlant) -> np.ndarray:
+    return np.concatenate([plant.a[1:], plant.b, plant.c[1:]])
+
+
+def _erls_arx_ols(y: np.ndarray, u: np.ndarray, k0: int = 4) -> tuple[np.ndarray, np.ndarray]:
+    phi = np.column_stack([-y[k0 - 1 : -1], -y[k0 - 2 : -2], u[k0 - 1 : -1], u[k0 - 2 : -2]])
+    theta, *_ = np.linalg.lstsq(phi, y[k0:], rcond=None)
+    return theta, y[k0:] - phi @ theta
+
+
+def _erls_ljung_box_pvalue(x: np.ndarray, m: int) -> float:
+    n = x.size
+    r = autocorrelation(x, m)[1:]
+    q = n * (n + 2) * np.sum(r**2 / (n - np.arange(1, m + 1)))
+    return float(scipy.stats.chi2.sf(q, m))
+
+
+@pytest.fixture(scope="module")
+def erls_noisy_data() -> tuple[np.ndarray, np.ndarray]:
+    plant = servo_motor_rajg()
+    rng = np.random.default_rng(2024)
+    u = prbs(3000, rng, n_bits=9)
+    e = white_noise(3000, rng, variance=0.01**2)
+    return plant.simulate(u, e), u
+
+
+def test_erls_noise_free_exact_recovery() -> None:
+    plant = servo_motor_rajg()
+    rng = np.random.default_rng(11)
+    u = prbs(2000, rng, n_bits=9)
+    y = plant.simulate(u)
+    res = ident.extended_rls_armax(y, u, forgetting=0.99, p0=1e6, start=4)
+    assert np.max(np.abs(res.theta[:4] - _erls_true_theta(plant)[:4])) < 1e-10
+    assert np.allclose(res.a, np.concatenate(([1.0], res.theta[:2])))
+    assert np.allclose(res.c, np.concatenate(([1.0], res.theta[4:])))
+
+
+@pytest.mark.parametrize("lam", [1.0, 0.995])
+def test_erls_batch_equivalence(erls_noisy_data: tuple[np.ndarray, np.ndarray], lam: float) -> None:
+    y, u = erls_noisy_data
+    k0, n, p0 = 4, y.size, 1000.0
+    res = ident.extended_rls_armax(y, u, forgetting=lam, p0=p0, start=k0)
+    w = res.posterior_residual
+    ks = np.arange(k0, n)
+    phi = np.column_stack([-y[ks - 1], -y[ks - 2], u[ks - 1], u[ks - 2], w[ks - 1], w[ks - 2]])
+    weights = lam ** (n - 1 - ks)
+    info = lam ** (n - k0) * np.eye(6) / p0 + phi.T @ (weights[:, None] * phi)
+    theta_batch = scipy.linalg.solve(info, phi.T @ (weights * y[ks]), assume_a="pos")
+    assert np.max(np.abs(res.theta - theta_batch)) / np.max(np.abs(theta_batch)) < 1e-10
+    # a-priori / a-posteriori bookkeeping
+    assert np.allclose(res.prior_error[ks], y[ks] - res.y_prior[ks])
+
+
+def test_erls_bias_ols_vs_erls() -> None:
+    plant = servo_motor_rajg()
+    theta_true = _erls_true_theta(plant)
+    est_ols, est_erls = [], []
+    for s in range(20):
+        rng = np.random.default_rng(1000 + s)
+        u = prbs(8000, rng, n_bits=10)
+        y = plant.simulate(u, white_noise(8000, rng, variance=0.01**2))
+        est_ols.append(_erls_arx_ols(y, u)[0])
+        est_erls.append(ident.extended_rls_armax(y, u, start=4).theta)
+    bias_ols = np.mean(est_ols, axis=0) - theta_true[:4]
+    bias_erls = np.mean(est_erls, axis=0) - theta_true
+    assert abs(bias_ols[0]) > 0.05
+    assert np.all(np.abs(bias_erls[:2]) < 0.2 * np.abs(bias_ols[:2]))
+    assert np.max(np.abs(bias_erls[:4])) < 0.01
+
+
+def test_erls_residual_whiteness(erls_noisy_data: tuple[np.ndarray, np.ndarray]) -> None:
+    y, u = erls_noisy_data
+    res = ident.extended_rls_armax(y, u, start=4)
+    y_hat = ident.armax_one_step_prediction(res.a, res.b, res.c, y, u, nk=1)
+    assert _erls_ljung_box_pvalue((y - y_hat)[50:], 20) > 0.05
+    resid_ols = _erls_arx_ols(y, u)[1]
+    assert _erls_ljung_box_pvalue(resid_ols[46:], 20) < 0.01
+
+
+def test_erls_predictor_matches_lfilter(erls_noisy_data: tuple[np.ndarray, np.ndarray]) -> None:
+    y, u = erls_noisy_data
+    res = ident.extended_rls_armax(y, u, start=4)
+    a, c = res.a, res.c
+    b = np.concatenate(([0.0], res.b))
+    ref = scipy.signal.lfilter(c - a, c, y) + scipy.signal.lfilter(b, c, u)
+    y_hat = ident.armax_one_step_prediction(a, res.b, c, y, u, nk=1)
+    assert np.max(np.abs(y_hat - ref)) < 1e-12
+
+
+def test_erls_pulse_plant_converges() -> None:
+    plant = armax_pulse_test_plant()
+    rng = np.random.default_rng(7)
+    u = prbs(4000, rng, n_bits=9, hold=3)
+    y = plant.simulate(u, white_noise(4000, rng, variance=0.05**2))
+    res = ident.extended_rls_armax(y, u)
+    assert np.max(np.abs(res.theta[:2] - _erls_true_theta(plant)[:2])) < 0.05
+
+
+def test_erls_input_validation() -> None:
+    with pytest.raises(ValueError):
+        ident.extended_rls_armax(np.zeros(10), np.zeros(9))
+    with pytest.raises(ValueError):
+        ident.extended_rls_armax(np.zeros(10), np.zeros(10), forgetting=0.0)
+    with pytest.raises(ValueError):
+        ident.extended_rls_armax(np.zeros(10), np.zeros(10), start=1)

@@ -35,11 +35,21 @@ Regressor (every input delayed by one sample, zeros for negative time)::
     phi(k) = [-y(k-1), ..., -y(k-ny), u_1(k-1), ..., u_1(k-nu_1), ..., u_m(k-nu_m)]
 
 :func:`rls_update`, :func:`rls_forgetting`.
+
+3. Extended recursive least squares for ARMAX models
+----------------------------------------------------
+Notebook ``extended_rls_armax.ipynb``; sources ``identificação/MQRE.m`` and
+``teste_impulso.m``. Pseudo-linear regression with a-posteriori residuals as
+noise estimates for ``A(q^-1) y(k) = B(q^-1) u(k-nk) + C(q^-1) e(k)``.
+
+:class:`ExtendedRlsArmaxResult`, :func:`extended_rls_armax`,
+:func:`armax_one_step_prediction`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -53,6 +63,9 @@ __all__ = [
     "mimo_arx_least_squares",
     "rls_update",
     "rls_forgetting",
+    "ExtendedRlsArmaxResult",
+    "extended_rls_armax",
+    "armax_one_step_prediction",
 ]
 
 
@@ -484,3 +497,192 @@ def rls_forgetting(
         theta, P, _ = rls_update(theta, P, phi, y[k], lam)
         theta_traj[k] = theta
     return theta, P, theta_traj
+
+
+# ---------------------------------------------------------------------------
+# 3. Extended recursive least squares for ARMAX models
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ExtendedRlsArmaxResult:
+    """Output of :func:`extended_rls_armax`.
+
+    Attributes
+    ----------
+    theta : np.ndarray, shape (p,)
+        Final estimate ``[a_1..a_na, b_0..b_{nb-1}, c_1..c_nc]``, ``p = na + nb + nc``.
+    a : np.ndarray, shape (na + 1,)
+        Monic ``[1, a_1, ..., a_na]``.
+    b : np.ndarray, shape (nb,)
+        ``[b_0, ..., b_{nb-1}]`` applied to ``u(k - nk)``.
+    c : np.ndarray, shape (nc + 1,)
+        Monic ``[1, c_1, ..., c_nc]``.
+    theta_history : np.ndarray, shape (N, p)
+        Estimate after the update at each sample (zeros before ``start``).
+    prior_error : np.ndarray, shape (N,)
+        A-priori prediction error ``eps(k) = y(k) - phi^T(k) theta(k-1)``
+        (``e`` in ``MQRE.m``).
+    posterior_residual : np.ndarray, shape (N,)
+        A-posteriori residual ``w(k) = y(k) - phi^T(k) theta(k)`` used as the
+        noise estimate in later regressors (``W`` in ``MQRE.m``).
+    y_prior : np.ndarray, shape (N,)
+        A-priori prediction ``phi^T(k) theta(k-1)`` (``Yhat`` in ``MQRE.m``).
+    trace_p : np.ndarray, shape (N,)
+        ``trace(P(k))`` after each update.
+    """
+
+    theta: np.ndarray
+    a: np.ndarray
+    b: np.ndarray
+    c: np.ndarray
+    theta_history: np.ndarray
+    prior_error: np.ndarray
+    posterior_residual: np.ndarray
+    y_prior: np.ndarray
+    trace_p: np.ndarray
+
+
+def extended_rls_armax(
+    y: np.ndarray,
+    u: np.ndarray,
+    na: int = 2,
+    nb: int = 2,
+    nc: int = 2,
+    nk: int = 1,
+    forgetting: float = 1.0,
+    p0: float = 1000.0,
+    theta0: np.ndarray | None = None,
+    start: int | None = None,
+) -> ExtendedRlsArmaxResult:
+    """Extended recursive least squares (pseudo-linear regression) for ARMAX.
+
+    Model ``A(q^-1) y(k) = B(q^-1) u(k - nk) + C(q^-1) e(k)`` with regressor
+
+    ``phi(k) = [-y(k-1..k-na), u(k-nk..k-nk-nb+1), w(k-1..k-nc)]^T``
+
+    where ``w`` are the a-posteriori residuals, exactly as in ``MQRE.m``::
+
+        eps(k)   = y(k) - phi^T theta(k-1)
+        K(k)     = P phi / (lambda + phi^T P phi)
+        theta(k) = theta(k-1) + K eps(k)
+        w(k)     = y(k) - phi^T theta(k)
+        P(k)     = (I - K phi^T) P / lambda
+
+    Parameters
+    ----------
+    y, u : np.ndarray, shape (N,)
+        Output and input sequences.
+    na, nb, nc : int
+        Number of ``a``, ``b`` and ``c`` coefficients.
+    nk : int, default 1
+        Input delay (samples), ``nk >= 0``.
+    forgetting : float, default 1.0
+        Forgetting factor ``lambda`` in ``(0, 1]``.
+    p0 : float, default 1000.0
+        Initial covariance ``P(0) = p0 * I``.
+    theta0 : np.ndarray, shape (p,), optional
+        Initial estimate (zeros by default).
+    start : int, optional
+        First updated sample (0-based). Defaults to ``max(na, nk + nb - 1, nc)``;
+        ``MQRE.m`` uses ``t = 5`` (1-based), i.e. ``start = 4``.
+
+    Returns
+    -------
+    ExtendedRlsArmaxResult
+    """
+    y = np.asarray(y, dtype=float).ravel()
+    u = np.asarray(u, dtype=float).ravel()
+    if y.shape != u.shape:
+        raise ValueError("y and u must have the same length.")
+    if not 0.0 < forgetting <= 1.0:
+        raise ValueError("forgetting must lie in (0, 1].")
+    n = y.size
+    p = na + nb + nc
+    if start is None:
+        start = max(na, nk + nb - 1, nc)
+    if start < max(na, nk + nb - 1, nc):
+        raise ValueError("start is too small for the requested orders.")
+    theta = np.zeros(p) if theta0 is None else np.asarray(theta0, dtype=float).copy()
+    cov = p0 * np.eye(p)
+    eye = np.eye(p)
+    w = np.zeros(n)
+    eps = np.zeros(n)
+    y_prior = np.zeros(n)
+    history = np.zeros((n, p))
+    trace_p = np.zeros(n)
+    for k in range(start, n):
+        phi = np.concatenate(
+            [
+                -y[k - na : k][::-1] if na else np.zeros(0),
+                u[k - nk - nb + 1 : k - nk + 1][::-1] if nb else np.zeros(0),
+                w[k - nc : k][::-1] if nc else np.zeros(0),
+            ]
+        )
+        y_prior[k] = phi @ theta
+        eps[k] = y[k] - y_prior[k]
+        p_phi = cov @ phi
+        gain = p_phi / (forgetting + phi @ p_phi)
+        theta = theta + gain * eps[k]
+        w[k] = y[k] - phi @ theta
+        cov = (eye - np.outer(gain, phi)) @ cov / forgetting
+        history[k] = theta
+        trace_p[k] = np.trace(cov)
+    return ExtendedRlsArmaxResult(
+        theta=theta,
+        a=np.concatenate(([1.0], theta[:na])),
+        b=theta[na : na + nb].copy(),
+        c=np.concatenate(([1.0], theta[na + nb :])),
+        theta_history=history,
+        prior_error=eps,
+        posterior_residual=w,
+        y_prior=y_prior,
+        trace_p=trace_p,
+    )
+
+
+def armax_one_step_prediction(
+    a: np.ndarray,
+    b: np.ndarray,
+    c: np.ndarray,
+    y: np.ndarray,
+    u: np.ndarray,
+    nk: int = 1,
+) -> np.ndarray:
+    """Optimal one-step-ahead ARMAX predictor ``C yhat = (C - A) y + B u(k - nk)``.
+
+    Zero initial conditions (all signals zero for negative time).
+
+    Parameters
+    ----------
+    a : np.ndarray, shape (na + 1,)
+        Monic ``[1, a_1, ..., a_na]``.
+    b : np.ndarray, shape (nb,)
+        ``[b_0, ..., b_{nb-1}]`` applied to ``u(k - nk)``.
+    c : np.ndarray, shape (nc + 1,)
+        Monic ``[1, c_1, ..., c_nc]`` (stable roots required).
+    y, u : np.ndarray, shape (N,)
+
+    Returns
+    -------
+    y_hat : np.ndarray, shape (N,)
+        Prediction ``yhat(k | k-1)``; ``y - y_hat`` is the innovation estimate.
+    """
+    a = np.asarray(a, dtype=float).ravel()
+    b = np.asarray(b, dtype=float).ravel()
+    c = np.asarray(c, dtype=float).ravel()
+    y = np.asarray(y, dtype=float).ravel()
+    u = np.asarray(u, dtype=float).ravel()
+    n = y.size
+    eps = np.zeros(n)
+    for k in range(n):
+        acc = 0.0
+        for i in range(1, a.size):
+            if k - i >= 0:
+                acc -= a[i] * y[k - i]
+        for j in range(b.size):
+            if k - nk - j >= 0:
+                acc += b[j] * u[k - nk - j]
+        for i in range(1, c.size):
+            if k - i >= 0:
+                acc += c[i] * eps[k - i]
+        eps[k] = y[k] - acc
+    return y - eps
