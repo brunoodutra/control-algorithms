@@ -12,14 +12,18 @@ import scipy.linalg
 import scipy.signal
 import scipy.signal as sig
 import scipy.stats
+from scipy.linalg import solve_discrete_are
+from scipy.signal import dlsim
 
 from control_algorithms import identification as ident
 from control_algorithms.plants import (
     TransferFunctionPlant,
     armax_pulse_test_plant,
+    drone_altitude,
     electronic_board_mimo,
     servo_motor_raj,
     servo_motor_rajg,
+    wood_berry_column,
 )
 from control_algorithms.utils import (
     autocorrelation,
@@ -371,3 +375,170 @@ def test_erls_input_validation() -> None:
         ident.extended_rls_armax(np.zeros(10), np.zeros(10), forgetting=0.0)
     with pytest.raises(ValueError):
         ident.extended_rls_armax(np.zeros(10), np.zeros(10), start=1)
+
+
+# ===========================================================================
+# 4. State-space least squares with measured (finite-difference) states  (replicates state_space_least_squares.ipynb Section 6)
+# ===========================================================================
+def _ssls_markov(A: np.ndarray, B: np.ndarray, C: np.ndarray, count: int = 30) -> np.ndarray:
+    out, Ak = [], np.eye(A.shape[0])
+    for _ in range(count):
+        out.append((C @ Ak @ B).ravel())
+        Ak = A @ Ak
+    return np.array(out)
+
+
+@pytest.fixture(scope="module")
+def ssls_servo_data() -> tuple[np.ndarray, np.ndarray, float]:
+    plant = servo_motor_raj()
+    rng = np.random.default_rng(3)
+    u = prbs(1000, rng, n_bits=7, hold=25)
+    e = white_noise(1000, rng, variance=1e-5)
+    y = simulate_difference_equation(plant.a, plant.b, u, plant.nk, servo_motor_rajg().c, e)
+    return y, u, plant.ts
+
+
+def test_ssls_measured_state_matrix_layout() -> None:
+    y = np.column_stack([np.arange(6.0) ** 2, np.arange(6.0)])
+    X = ident.measured_state_matrix(y, 3, 0.5)
+    assert X.shape == (6, 6)
+    np.testing.assert_allclose(X[:, 0], y[:, 0])
+    np.testing.assert_allclose(X[1:, 1], np.diff(y[:, 0]) / 0.5)
+    np.testing.assert_allclose(X[2:, 2], np.diff(y[:, 0], 2) / 0.25)
+    np.testing.assert_allclose(X[:, 3], y[:, 1])
+    assert X[0, 1] == 0.0 and X[0, 4] == 0.0
+
+
+@pytest.mark.parametrize("n", [2, 3])
+def test_ssls_exact_recovery_siso_all_pole(n: int) -> None:
+    drone = drone_altitude()
+    a = np.poly(drone.A)
+    b = np.array([0.0347])
+    u = prbs(600, np.random.default_rng(7), n_bits=7, hold=3)
+    y = simulate_difference_equation(a, b, u, 1)
+    h_true = simulate_difference_equation(a, b, np.r_[1.0, np.zeros(30)], 1)[1:]
+    res = ident.state_space_least_squares(y, u, n, drone.ts)
+    assert np.max(np.abs(_ssls_markov(res.A, res.B, res.C).ravel() - h_true)) < 1e-10
+    if n == 2:
+        assert np.max(np.abs(np.poly(res.A) - a)) < 1e-10
+        T = np.array([[1.0, 0.0], [1.0 / drone.ts, -1.0 / drone.ts]])
+        A_comp = np.array([[-a[1], -a[2]], [1.0, 0.0]])
+        assert np.max(np.abs(res.A - T @ A_comp @ np.linalg.inv(T))) < 1e-10
+
+
+def test_ssls_exact_recovery_mimo_matrix_arx() -> None:
+    A1 = np.array([[-1.6, 0.2], [-0.1, -1.5]])
+    A2 = np.array([[0.68, -0.1], [0.05, 0.6]])
+    B0 = np.array([[0.5, -0.3], [0.2, 0.4]])
+    A_cal = np.block([[-A1, -A2], [np.eye(2), np.zeros((2, 2))]])
+    B_cal = np.vstack([B0, np.zeros((2, 2))])
+    C_cal = np.hstack([np.eye(2), np.zeros((2, 2))])
+    rng = np.random.default_rng(7)
+    U = np.column_stack([prbs(800, rng, n_bits=8, hold=2), prbs(800, rng, n_bits=9, hold=3)])
+    Y, _ = simulate_state_space(A_cal, B_cal, C_cal, np.zeros((2, 2)), U)
+    res = ident.state_space_least_squares(Y, U, 2, 1.0)
+    assert np.max(np.abs(_ssls_markov(res.A, res.B, res.C) - _ssls_markov(A_cal, B_cal, C_cal))) < 1e-10
+    eig_err = np.sort_complex(np.linalg.eigvals(res.A)) - np.sort_complex(np.linalg.eigvals(A_cal))
+    assert np.max(np.abs(eig_err)) < 1e-10
+
+
+@pytest.mark.parametrize("p0", [1.0, 1000.0])
+@pytest.mark.parametrize("residual", ["state", "output", None])
+def test_ssls_recursive_equals_regularized_ls(ssls_servo_data: tuple[np.ndarray, np.ndarray, float], p0: float, residual: str | None) -> None:
+    y, u, ts = ssls_servo_data
+    res = ident.state_space_least_squares(y, u, 2, ts, method="recursive", residual=residual, p0=p0)
+    k0 = 2
+    if residual == "state":
+        w_reg = res.residuals
+    elif residual == "output":
+        w_reg = res.residuals @ res.C.T
+    else:
+        w_reg = np.zeros((len(y), 0))
+    Phi = np.hstack([res.X[k0 - 1 : -1], u[k0 - 1 : -1, None], w_reg[k0 - 1 : -1]])
+    n_phi = Phi.shape[1]
+    theta0 = 0.1 * np.ones((n_phi, res.X.shape[1]))
+    ref = np.linalg.solve(np.eye(n_phi) / p0 + Phi.T @ Phi, theta0 / p0 + Phi.T @ res.X[k0:])
+    assert np.max(np.abs(res.theta - ref)) / np.max(np.abs(ref)) < 1e-10
+    if residual is not None:
+        assert res.gamma is not None and res.gamma.shape[0] == 2
+
+
+def _ssls_dare_gain(
+    A: np.ndarray, C: np.ndarray, Q: np.ndarray, R: np.ndarray, S: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    S = np.zeros((A.shape[0], C.shape[0])) if S is None else S
+    P = solve_discrete_are(A.T, C.T, Q, R, s=S)
+    return (A @ P @ C.T + S) @ np.linalg.inv(C @ P @ C.T + R), P
+
+
+@pytest.mark.parametrize("with_cross", [False, True])
+def test_ssls_kalman_gain_vs_dare(with_cross: bool) -> None:
+    rng = np.random.default_rng(5)
+    M = rng.standard_normal((3, 3))
+    A = 0.9 * M / np.max(np.abs(np.linalg.eigvals(M)))
+    C = rng.standard_normal((2, 3))
+    G = rng.standard_normal((3, 3))
+    Q = G @ G.T + 0.1 * np.eye(3)
+    R = np.diag([0.5, 0.2])
+    S = 0.1 * rng.standard_normal((3, 2)) if with_cross else None
+    L, P, _ = ident.stochastic_kalman_gain(A, C, Q, R, S)
+    L_ref, P_ref = _ssls_dare_gain(A, C, Q, R, S)
+    assert np.max(np.abs(L - L_ref)) < 1e-10
+    assert np.max(np.abs(P - P_ref)) / np.max(np.abs(P_ref)) < 1e-10
+    if not with_cross:
+        L_s, _, _ = ident.stochastic_kalman_gain(A, C, Q, R, None, script_recursion=True)
+        assert np.max(np.abs(L_s - L)) < 1e-10
+
+
+def test_ssls_kalman_gain_innovation_closed_form() -> None:
+    g = servo_motor_rajg()
+    A = np.array([[-g.a[1], 1.0], [-g.a[2], 0.0]])
+    C = np.array([[1.0, 0.0]])
+    K = (g.c[1:] - g.a[1:]).reshape(2, 1)
+    L, P, _ = ident.stochastic_kalman_gain(A, C, K @ K.T, 1.0, K)
+    assert np.max(np.abs(L - K)) < 1e-10
+    assert np.max(np.abs(P)) < 1e-10
+    L_script, _, _ = ident.stochastic_kalman_gain(A, C, K @ K.T, 1.0, K, script_recursion=True)
+    assert np.max(np.abs(L_script - K)) > 1e-2  # documented deviation of the literal script
+
+
+def test_ssls_simulation_and_predictor_vs_dlsim(ssls_servo_data: tuple[np.ndarray, np.ndarray, float]) -> None:
+    y, u, ts = ssls_servo_data
+    res = ident.state_space_least_squares(y, u, 2, ts)
+    L, _, _ = ident.stochastic_kalman_gain(res.A, res.C, np.diag(res.W), np.diag(res.V))
+    y_kf, _ = ident.kalman_one_step_predictor(res.A, res.B, res.C, L, u, y, res.X[0])
+    _, y_ref, _ = dlsim(
+        (res.A - L @ res.C, np.hstack([res.B, L]), res.C, np.zeros((1, 2)), ts),
+        np.column_stack([u, y]),
+        x0=res.X[0],
+    )
+    assert np.max(np.abs(y_kf - y_ref)) < 1e-10
+
+    wb = wood_berry_column().to_state_space(1.0)
+    r1 = np.zeros(400)
+    r1[10:200], r1[200:] = 0.96, 0.5
+    r2 = np.zeros(400)
+    r2[100:300], r2[300:] = 0.5, 1.0
+    U = np.column_stack([r1, r2])
+    Y, _ = simulate_state_space(wb.A, wb.B, wb.C, wb.D, U)
+    res_wb = ident.state_space_least_squares(Y, U, 2, 1.0, method="recursive", residual="output",
+                                           p0=500.0, theta0=0.0, start=4)
+    assert res_wb.gamma is not None and res_wb.gamma.shape == (4, 2)
+    y_sim, _ = simulate_state_space(res_wb.A, res_wb.B, res_wb.C, np.zeros((2, 2)), U)
+    _, y_ref, _ = dlsim((res_wb.A, res_wb.B, res_wb.C, np.zeros((2, 2)), 1.0), U)
+    assert np.max(np.abs(y_sim - y_ref)) < 1e-10
+    q = ident.ss_quality_indices(Y, y_sim, 2, 1)
+    assert np.all(q["fit"] > 90.0)
+
+
+def test_ssls_order_selection_aic(ssls_servo_data: tuple[np.ndarray, np.ndarray, float]) -> None:
+    y, u, ts = ssls_servo_data
+    plant = servo_motor_raj()
+    rng = np.random.default_rng(3)
+    u_full = prbs(2000, rng, n_bits=7, hold=25)
+    e = white_noise(2000, rng, variance=1e-5)
+    y_full = simulate_difference_equation(plant.a, plant.b, u_full, plant.nk, servo_motor_rajg().c, e)
+    sel = ident.order_selection_aic(y_full[:1000], u_full[:1000], y_full[1000:], u_full[1000:], ts)
+    assert sel["aic"].shape == (4,) and sel["r2"].shape == (4, 1)
+    assert int(sel["best_aic"]) > 1 and int(sel["best_aic_script"]) > 1
+    assert sel["fit"][0, 0] < sel["fit"][1, 0]  # n = 1 (no derivative) is insufficient

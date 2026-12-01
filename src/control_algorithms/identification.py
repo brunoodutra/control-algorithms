@@ -44,6 +44,18 @@ noise estimates for ``A(q^-1) y(k) = B(q^-1) u(k-nk) + C(q^-1) e(k)``.
 
 :class:`ExtendedRlsArmaxResult`, :func:`extended_rls_armax`,
 :func:`armax_one_step_prediction`.
+
+4. State-space least squares with measured (finite-difference) states
+---------------------------------------------------------------------
+Notebook ``state_space_least_squares.ipynb``; sources ``SS_mq/mq_nr_ee*.m``,
+``MQR_SS/ident_MQR_SS*.m``, ``MQR_SS/MQR_SS_WB*.m``, ``MQR_SS/MQ_SS_drone.m``,
+``plantas_processos/ident_MQR_SS_master.m``, ``plantas_processos/AIC_MQR_SS.m``
+and ``SS_mq/kalman_stochastic_gain.m``.
+
+:class:`SSLSResult`, :func:`measured_state_matrix`,
+:func:`state_space_least_squares`, :func:`stochastic_kalman_gain`,
+:func:`kalman_one_step_predictor`, :func:`ss_quality_indices`,
+:func:`order_selection_aic`.
 """
 
 from __future__ import annotations
@@ -66,6 +78,13 @@ __all__ = [
     "ExtendedRlsArmaxResult",
     "extended_rls_armax",
     "armax_one_step_prediction",
+    "SSLSResult",
+    "measured_state_matrix",
+    "state_space_least_squares",
+    "stochastic_kalman_gain",
+    "kalman_one_step_predictor",
+    "ss_quality_indices",
+    "order_selection_aic",
 ]
 
 
@@ -686,3 +705,383 @@ def armax_one_step_prediction(
                 acc += c[i] * eps[k - i]
         eps[k] = y[k] - acc
     return y - eps
+
+
+# ---------------------------------------------------------------------------
+# 4. State-space least squares with measured (finite-difference) states
+# ---------------------------------------------------------------------------
+def _scaled_lstsq(phi: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Least squares with column equilibration (the 1/Ts^j columns are badly scaled)."""
+    scale = np.sqrt(np.sum(phi**2, axis=0))
+    scale[scale == 0.0] = 1.0
+    theta_s, *_ = np.linalg.lstsq(phi / scale, target, rcond=None)
+    return theta_s / scale[:, None]
+
+
+def measured_state_matrix(y: np.ndarray, n: int, ts: float) -> np.ndarray:
+    """Measured state built from each output and its successive backward differences.
+
+    For output ``i`` the block is ``[y_i, D y_i, D^2 y_i, ..., D^{n-1} y_i]`` with
+    ``D z(k) = (z(k) - z(k-1)) / ts`` and ``D z(0) = 0`` (plant assumed at rest),
+    exactly as the loop of ``ident_MQR_SS_master.m``.
+
+    Parameters
+    ----------
+    y : np.ndarray, shape (N,) or (N, ny)
+        Measured outputs.
+    n : int
+        Number of measured states per output (order per output, ``n >= 1``).
+    ts : float
+        Sampling period.
+
+    Returns
+    -------
+    X : np.ndarray, shape (N, n * ny)
+        Columns ordered output by output: ``[y_1, Dy_1, ..., y_2, Dy_2, ...]``.
+    """
+    if n < 1:
+        raise ValueError("n must be >= 1.")
+    y = _as_columns(y)
+    n_samples, ny = y.shape
+    X = np.zeros((n_samples, n * ny))
+    for i in range(ny):
+        col = i * n
+        X[:, col] = y[:, i]
+        for j in range(1, n):
+            X[1:, col + j] = (X[1:, col + j - 1] - X[:-1, col + j - 1]) / ts
+    return X
+
+
+@dataclass(frozen=True)
+class SSLSResult:
+    """Identified measured-state model ``x(k+1) = A x + B u + Gamma w``, ``y = C x``.
+
+    Attributes
+    ----------
+    A : np.ndarray, shape (nx, nx)
+    B : np.ndarray, shape (nx, nu)
+    C : np.ndarray, shape (ny, nx)
+    gamma : np.ndarray or None, shape (nx, nw)
+        Residual (noise) coefficient matrix of the extended regression
+        (``nw = nx`` for ``residual="state"``, ``nw = ny`` for ``"output"``).
+    W : np.ndarray, shape (nx,)
+        Sample variances of the state-equation residuals ``x(k) - x_hat(k)``.
+    V : np.ndarray, shape (ny,)
+        Sample variances of the one-step output residuals ``y(k) - C x_hat(k)``.
+    X : np.ndarray, shape (N, nx)
+        Measured state sequence.
+    X_hat : np.ndarray, shape (N, nx)
+        One-step predicted states (zeros before ``start``).
+    residuals : np.ndarray, shape (N, nx)
+        State-equation residuals (zeros before ``start``).
+    trace_p : np.ndarray, shape (N,)
+        ``trace(P)`` history (recursive method only, zeros otherwise).
+    theta : np.ndarray, shape (n_phi, nx)
+        Final parameter matrix (``x(k)^T = phi(k)^T theta``).
+    """
+
+    A: np.ndarray
+    B: np.ndarray
+    C: np.ndarray
+    gamma: np.ndarray | None
+    W: np.ndarray
+    V: np.ndarray
+    X: np.ndarray
+    X_hat: np.ndarray
+    residuals: np.ndarray
+    trace_p: np.ndarray
+    theta: np.ndarray
+
+
+def state_space_least_squares(
+    y: np.ndarray,
+    u: np.ndarray,
+    n: int,
+    ts: float,
+    method: str = "batch",
+    residual: str | None = "state",
+    p0: float = 1.0,
+    theta0: float = 0.1,
+    lam: float = 1.0,
+    start: int | None = None,
+) -> SSLSResult:
+    """Least-squares identification of ``(A, B, C)`` from measured states.
+
+    ``method="batch"`` solves the normal equations of ``mq_nr_ee.m`` / ``MQ_SS_drone.m``:
+    ``x(k) = A x(k-1) + B u(k-1) + w(k)``. ``method="recursive"`` runs the extended
+    RLS of ``ident_MQR_SS_master.m``, whose regressor also contains the previous
+    a-posteriori residual, ``x(k) = A x(k-1) + B u(k-1) + Gamma w(k-1) + w(k)``.
+    ``C`` is the least-squares map from the measured state to the output.
+
+    Parameters
+    ----------
+    y : np.ndarray, shape (N,) or (N, ny)
+    u : np.ndarray, shape (N,) or (N, nu)
+    n : int
+        Measured states per output (``nx = n * ny``).
+    ts : float
+        Sampling period.
+    method : {"batch", "recursive"}
+    residual : {"state", "output", None}
+        Recursive method only: residual fed back in the regressor, the full state
+        residual (``ident_MQR_SS_master.m``, ``MQR_SS_WB.m``), its output
+        projection ``C w`` (``MQR_SS_WB_2.m``) or none (``plantas_processos/MQR_SS.m``).
+    p0 : float
+        Initial covariance ``P(0) = p0 I`` (recursive).
+    theta0 : float
+        Initial value of every parameter (recursive).
+    lam : float
+        Forgetting factor (recursive).
+    start : int, optional
+        First sample index ``k`` used as a target; default ``n`` (only differences
+        computed from genuine samples enter the regression).
+
+    Returns
+    -------
+    SSLSResult
+    """
+    y = _as_columns(y)
+    u = _as_columns(u)
+    n_samples, ny = y.shape
+    nu = u.shape[1]
+    X = measured_state_matrix(y, n, ts)
+    nx = X.shape[1]
+    k0 = n if start is None else int(start)
+    C = _scaled_lstsq(X, y).T
+    X_hat = np.zeros_like(X)
+    resid = np.zeros_like(X)
+    trace_p = np.zeros(n_samples)
+    gamma = None
+
+    if method == "batch":
+        phi = np.hstack([X[k0 - 1 : -1], u[k0 - 1 : -1]])
+        theta = _scaled_lstsq(phi, X[k0:])
+        X_hat[k0:] = phi @ theta
+        resid[k0:] = X[k0:] - X_hat[k0:]
+    elif method == "recursive":
+        if residual not in ("state", "output", None):
+            raise ValueError("residual must be 'state', 'output' or None.")
+        nw = {"state": nx, "output": ny, None: 0}[residual]
+        n_phi = nx + nu + nw
+        theta = theta0 * np.ones((n_phi, nx))
+        P = p0 * np.eye(n_phi)
+        w_reg = np.zeros((n_samples, nw))
+        for k in range(k0, n_samples):
+            phi = np.concatenate([X[k - 1], u[k - 1], w_reg[k - 1]])
+            x_pred = phi @ theta
+            X_hat[k] = x_pred
+            err = X[k] - x_pred
+            Pphi = P @ phi
+            gain = Pphi / (lam + phi @ Pphi)
+            theta = theta + np.outer(gain, err)
+            w_post = X[k] - phi @ theta
+            resid[k] = w_post
+            if residual == "state":
+                w_reg[k] = w_post
+            elif residual == "output":
+                w_reg[k] = C @ w_post
+            P = (P - np.outer(gain, Pphi)) / lam
+            trace_p[k] = np.trace(P)
+        if nw:
+            gamma = theta[nx + nu :].T
+    else:
+        raise ValueError("method must be 'batch' or 'recursive'.")
+
+    A = theta[:nx].T
+    B = theta[nx : nx + nu].T
+    W = np.var(resid[k0:], axis=0, ddof=1)
+    V = np.var(y[k0:] - X_hat[k0:] @ C.T, axis=0, ddof=1)
+    return SSLSResult(A, B, C, gamma, W, V, X, X_hat, resid, trace_p, theta)
+
+
+def stochastic_kalman_gain(
+    A: np.ndarray,
+    C: np.ndarray,
+    Q: np.ndarray,
+    R: np.ndarray,
+    S: np.ndarray | None = None,
+    p0: float = 100.0,
+    max_iter: int = 4000,
+    tol: float = 1e-13,
+    script_recursion: bool = False,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Steady-state one-step predictor gain by iterating the Riccati difference equation.
+
+    ``P <- A P A^T + Q - (A P C^T + S)(C P C^T + R)^{-1}(A P C^T + S)^T`` from
+    ``P(0) = p0 I``; ``L = (A P C^T + S)(C P C^T + R)^{-1}``
+    (``SS_mq/kalman_stochastic_gain.m`` with ``Q = G R G^T``, ``S = G R``).
+
+    Parameters
+    ----------
+    A : np.ndarray, shape (nx, nx)
+    C : np.ndarray, shape (ny, nx)
+    Q : np.ndarray, shape (nx, nx)
+        Process-noise covariance.
+    R : np.ndarray, shape (ny, ny)
+        Measurement-noise covariance.
+    S : np.ndarray, shape (nx, ny), optional
+        Cross covariance ``E[w v^T]`` (zero by default).
+    p0 : float
+        ``P(0) = p0 I`` (the script uses 100).
+    max_iter : int
+        Maximum iterations (the script runs exactly 4000).
+    tol : float
+        Stop when ``max|P(k) - P(k-1)| <= tol * max(1, max|P(k)|)``.
+    script_recursion : bool
+        If true, reproduce the script literally: cross term on one side of the
+        update only and gain ``A P C^T (C P C^T + R)^{-1}`` (identical to the
+        correct form only when ``S = 0``).
+
+    Returns
+    -------
+    L : np.ndarray, shape (nx, ny)
+    P : np.ndarray, shape (nx, nx)
+        Steady-state a-priori error covariance.
+    n_iter : int
+    """
+    A = np.atleast_2d(np.asarray(A, dtype=float))
+    C = np.atleast_2d(np.asarray(C, dtype=float))
+    nx, ny = A.shape[0], C.shape[0]
+    Q = np.asarray(Q, dtype=float).reshape(nx, nx)
+    R = np.asarray(R, dtype=float).reshape(ny, ny)
+    S = np.zeros((nx, ny)) if S is None else np.asarray(S, dtype=float).reshape(nx, ny)
+    P = p0 * np.eye(nx)
+    n_iter = 0
+    for n_iter in range(1, max_iter + 1):
+        apc = A @ P @ C.T
+        innov = C @ P @ C.T + R
+        if script_recursion:
+            P_new = A @ P @ A.T + Q - apc @ np.linalg.solve(innov, (apc + S).T)
+        else:
+            P_new = A @ P @ A.T + Q - (apc + S) @ np.linalg.solve(innov, (apc + S).T)
+            P_new = 0.5 * (P_new + P_new.T)
+        done = np.max(np.abs(P_new - P)) <= tol * max(1.0, np.max(np.abs(P_new)))
+        P = P_new
+        if done:
+            break
+    innov = C @ P @ C.T + R
+    cross = A @ P @ C.T if script_recursion else A @ P @ C.T + S
+    L = np.linalg.solve(innov.T, cross.T).T
+    return L, P, n_iter
+
+
+def kalman_one_step_predictor(
+    A: np.ndarray,
+    B: np.ndarray,
+    C: np.ndarray,
+    L: np.ndarray,
+    u: np.ndarray,
+    y: np.ndarray,
+    x0: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run ``x_hat(k+1) = (A - L C) x_hat(k) + B u(k) + L y(k)``, ``y_hat(k) = C x_hat(k)``.
+
+    Parameters
+    ----------
+    A, B, C, L : np.ndarray, shapes (nx, nx), (nx, nu), (ny, nx), (nx, ny)
+    u : np.ndarray, shape (N,) or (N, nu)
+    y : np.ndarray, shape (N,) or (N, ny)
+    x0 : np.ndarray, shape (nx,), optional
+
+    Returns
+    -------
+    y_hat : np.ndarray, shape (N, ny)
+    x_hat : np.ndarray, shape (N, nx)
+    """
+    u = _as_columns(u)
+    y = _as_columns(y)
+    nx = A.shape[0]
+    x = np.zeros(nx) if x0 is None else np.asarray(x0, dtype=float).copy()
+    x_hat = np.zeros((u.shape[0], nx))
+    for k in range(u.shape[0]):
+        x_hat[k] = x
+        x = A @ x + B @ u[k] + L @ (y[k] - C @ x)
+    return x_hat @ C.T, x_hat
+
+
+def ss_quality_indices(y: np.ndarray, y_hat: np.ndarray, n: int, n_params: int) -> dict[str, np.ndarray | float]:
+    """Quality indices of ``ident_MQR_SS_master.m`` / ``AIC_MQR_SS.m`` (corrected).
+
+    Parameters
+    ----------
+    y, y_hat : np.ndarray, shape (N,) or (N, ny)
+        Measured and simulated outputs.
+    n : int
+        Order per output (penalty of the script's AIC).
+    n_params : int
+        Number of estimated parameters ``d`` (standard AIC).
+
+    Returns
+    -------
+    dict
+        ``mse`` (ny,), ``mse_total`` (script ``emq_``), ``aic_script = (1 + n/N) mse_total``,
+        ``aic = N ln det(E^T E / N) + 2 d``, ``r2`` (ny,) in %, ``fit`` (ny,) NRMSE fit in %.
+    """
+    y = _as_columns(y)
+    e = y - _as_columns(y_hat)
+    N = y.shape[0]
+    sse = np.sum(e**2, axis=0)
+    sst = np.sum((y - y.mean(axis=0)) ** 2, axis=0)
+    mse_total = float(np.sum(sse) / N)
+    _, logdet = np.linalg.slogdet(e.T @ e / N)
+    return {
+        "mse": sse / N,
+        "mse_total": mse_total,
+        "aic_script": (1.0 + n / N) * mse_total,
+        "aic": N * logdet + 2.0 * n_params,
+        "r2": 100.0 * (1.0 - sse / sst),
+        "fit": 100.0 * (1.0 - np.sqrt(sse) / np.sqrt(sst)),
+    }
+
+
+def order_selection_aic(
+    y_id: np.ndarray,
+    u_id: np.ndarray,
+    y_val: np.ndarray,
+    u_val: np.ndarray,
+    ts: float,
+    orders: tuple[int, ...] = (1, 2, 3, 4),
+    **kwargs: object,
+) -> dict[str, np.ndarray]:
+    """Order sweep of ``AIC_MQR_SS.m``: identify for each ``n``, free-run on validation data.
+
+    Parameters
+    ----------
+    y_id, u_id : np.ndarray, shapes (Ni, ny), (Ni, nu)
+        Identification data.
+    y_val, u_val : np.ndarray, shapes (Nv, ny), (Nv, nu)
+        Validation data (contiguous continuation of the identification record).
+    ts : float
+    orders : tuple of int
+        Candidate orders per output.
+    **kwargs
+        Forwarded to :func:`state_space_least_squares`.
+
+    Returns
+    -------
+    dict of np.ndarray
+        ``orders``, ``aic_script``, ``aic``, ``mse_total`` of shape (n_orders,) and
+        ``r2``, ``fit`` of shape (n_orders, ny); ``best_aic`` / ``best_aic_script``
+        are the selected orders.
+    """
+    y_id, u_id, y_val, u_val = map(_as_columns, (y_id, u_id, y_val, u_val))
+    y_all = np.vstack([y_id, y_val])
+    n_id = y_id.shape[0]
+    out: dict[str, list] = {k: [] for k in ("aic_script", "aic", "mse_total", "r2", "fit")}
+    for n in orders:
+        res = state_space_least_squares(y_id, u_id, n, ts, **kwargs)
+        x = measured_state_matrix(y_all, n, ts)[n_id].copy()
+        y_sim = np.zeros_like(y_val)
+        for k in range(y_val.shape[0]):
+            y_sim[k] = res.C @ x
+            x = res.A @ x + res.B @ u_val[k]
+        nx, nu = res.B.shape
+        d = nx * (nx + nu) + (0 if res.gamma is None else res.gamma.size)
+        idx = ss_quality_indices(y_val, y_sim, n, d)
+        for key in out:
+            out[key].append(idx[key])
+    result = {k: np.asarray(v) for k, v in out.items()}
+    result["orders"] = np.asarray(orders)
+    result["best_aic"] = np.asarray(orders[int(np.argmin(result["aic"]))])
+    result["best_aic_script"] = np.asarray(orders[int(np.argmin(result["aic_script"]))])
+    return result
