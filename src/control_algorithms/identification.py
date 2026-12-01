@@ -68,6 +68,15 @@ are shared with the past-output methods below.
 :func:`moesp_state_space`, :func:`moesp_order_by_gap`,
 :func:`moesp_order_by_noise_floor`, :func:`markov_parameters`,
 :func:`frequency_response`.
+
+6. Past-output subspace identification (PO-MOESP and N4SID)
+-----------------------------------------------------------
+Notebook ``subspace_past_output.ipynb``; sources ``SS_mq/estados.m`` /
+``estados1.m`` (PO-MOESP with the oblique projection coefficient
+``xi = R32 R22^+``) and ``SS_mq/estados4.m`` (N4SID, Van Overschee & De Moor
+Algorithm 1 with state sequences). Both use :func:`block_hankel`.
+
+:func:`po_moesp`, :func:`n4sid`.
 """
 
 from __future__ import annotations
@@ -105,6 +114,8 @@ __all__ = [
     "moesp_order_by_noise_floor",
     "markov_parameters",
     "frequency_response",
+    "po_moesp",
+    "n4sid",
 ]
 
 
@@ -1309,3 +1320,165 @@ def frequency_response(A: np.ndarray, B: np.ndarray, C: np.ndarray, D: np.ndarra
     n = A.shape[0]
     eye = np.eye(n)
     return np.array([C @ np.linalg.solve(np.exp(1j * wk) * eye - A, B) + D for wk in np.asarray(w)])
+
+
+# ---------------------------------------------------------------------------
+# 6. Past-output subspace identification (PO-MOESP and N4SID)
+# ---------------------------------------------------------------------------
+def _pinv(M: np.ndarray) -> np.ndarray:
+    """Pseudo-inverse with MATLAB's default tolerance ``max(size) * eps * sigma_max``."""
+    return np.linalg.pinv(M, rcond=max(M.shape) * np.finfo(float).eps)
+
+
+def _lq(M: np.ndarray) -> np.ndarray:
+    """Lower-triangular factor ``L`` of ``M = L Q`` (MATLAB ``qr(M', 0)'``)."""
+    return np.linalg.qr(M.T, mode="r").T
+
+
+def po_moesp(
+    u: np.ndarray,
+    y: np.ndarray,
+    k: int,
+    n: int,
+    markov_rows: int = 3,
+    markov_cols: int = 2,
+    weighting: str = "xi",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """PO-MOESP with the oblique-projection coefficient (``estados.m``).
+
+    Builds ``2k`` block rows, takes the LQ factor of ``[Uf; Up; Yp; Yf]``,
+    computes ``xi = R32 R22^+`` (the coefficient of the past data in the
+    oblique projection ``Yf /_{Uf} Wp``), and obtains ``A, C`` from the
+    shift invariance of ``U_1 S_1^{1/2}`` and ``B, D`` from the Markov
+    parameters stored in the first block column of the Toeplitz estimate
+    ``(R31 - R32 R22^+ R21) R11^{-1}``.
+
+    Parameters
+    ----------
+    u : np.ndarray, shape (N,) or (N, m)
+    y : np.ndarray, shape (N,) or (N, l)
+    k : int
+        Past = future horizon (block rows of each half).
+    n : int
+        Model order (``n <= l * markov_rows`` and ``n < l * k``).
+    markov_rows, markov_cols : int
+        Size of the block-Hankel matrix of Markov parameters used for ``B``
+        (``estados.m`` uses 3 x 2, i.e. ``G1..G4``); needs
+        ``markov_rows + markov_cols <= k``.
+    weighting : {"xi", "r32"}
+        Matrix whose SVD gives the extended observability matrix:
+        ``"xi"`` = ``R32 R22^+`` (``estados.m``, default) or ``"r32"`` =
+        ``R32`` (Verhaegen's PO-MOESP; same column space, lower variance).
+
+    Returns
+    -------
+    A : np.ndarray, shape (n, n)
+    B : np.ndarray, shape (n, m)
+    C : np.ndarray, shape (l, n)
+    D : np.ndarray, shape (l, m)
+    singular_values : np.ndarray, shape (min(l k, k (m + l)),)
+        Singular values of the weighted matrix (``xi`` or ``R32``).
+    """
+    u2, y2 = _as_columns(u), _as_columns(y)
+    m, l = u2.shape[1], y2.shape[1]
+    if weighting not in ("xi", "r32"):
+        raise ValueError("weighting must be 'xi' or 'r32'.")
+    if markov_rows + markov_cols > k:
+        raise ValueError("need markov_rows + markov_cols <= k.")
+    j = y2.shape[0] - 2 * k + 1
+    U = block_hankel(u2.T, 2 * k, j)
+    Y = block_hankel(y2.T, 2 * k, j)
+    km, kl = k * m, k * l
+    Up, Uf = U[:km], U[km:]
+    Yp, Yf = Y[:kl], Y[kl:]
+    L = _lq(np.vstack([Uf, Up, Yp, Yf]))
+    R11 = L[:km, :km]
+    R21 = L[km : 2 * km + kl, :km]
+    R22 = L[km : 2 * km + kl, km : 2 * km + kl]
+    R31 = L[2 * km + kl :, :km]
+    R32 = L[2 * km + kl :, km : 2 * km + kl]
+    R22_pinv = _pinv(R22)
+    xi = R32 @ R22_pinv
+    UU, ss, _ = np.linalg.svd(xi if weighting == "xi" else R32)
+    Ok = UU[:, :n] * np.sqrt(ss[:n])
+    C = Ok[:l, :]
+    A = _pinv(Ok[: l * (k - 1)]) @ Ok[l : l * k]
+    toep = (R31 - xi @ R21) @ np.linalg.inv(R11)
+    G = toep[:, :m]
+    if n > l * markov_rows:
+        raise ValueError("need n <= l * markov_rows.")
+    D = G[:l].copy()
+    markov = [G[i * l : (i + 1) * l] for i in range(k)]
+    Hk = np.block(
+        [[markov[1 + r + c] for c in range(markov_cols)] for r in range(markov_rows)]
+    )
+    Ck = _pinv(Ok[: markov_rows * l]) @ Hk
+    B = Ck[:, :m]
+    return A, B, C, D, ss
+
+
+def n4sid(
+    u: np.ndarray, y: np.ndarray, i: int, n: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """N4SID with state sequences (``estados4.m``; Van Overschee & De Moor Alg. 1).
+
+    The data are scaled by ``1/sqrt(j)`` so that ``R R^T`` is the sample
+    covariance. Oblique projections ``O_i = Yf /_{Uf} Wp`` and
+    ``O_{i-1} = Yf^- /_{Uf^-} Wp^+`` give the state sequences
+    ``X_i = Gamma_i^+ O_i`` and ``X_{i+1} = Gamma_{i-1}^+ O_{i-1}``; then
+    ``[X_{i+1}; Y_{i|i}] = [A B; C D] [X_i; U_{i|i}]`` is solved by least
+    squares.
+
+    Parameters
+    ----------
+    u : np.ndarray, shape (N,) or (N, m)
+    y : np.ndarray, shape (N,) or (N, l)
+    i : int
+        Number of past (= future) block rows.
+    n : int
+        Model order, ``1 <= n <= l i - 1``.
+
+    Returns
+    -------
+    A : np.ndarray, shape (n, n)
+    B : np.ndarray, shape (n, m)
+    C : np.ndarray, shape (l, n)
+    D : np.ndarray, shape (l, m)
+    singular_values : np.ndarray, shape (l i,)
+        Singular values of the oblique projection ``O_i``.
+    """
+    u2, y2 = _as_columns(u), _as_columns(y)
+    m, l = u2.shape[1], y2.shape[1]
+    j = u2.shape[0] - 2 * i + 1
+    U = block_hankel((u2 / np.sqrt(j)).T, 2 * i, j)
+    Y = block_hankel((y2 / np.sqrt(j)).T, 2 * i, j)
+    R = _lq(np.vstack([U, Y]))[: 2 * i * (m + l), : 2 * i * (m + l)]
+    mi2 = 2 * m * i
+
+    def _oblique(Rf: np.ndarray, Wp: np.ndarray, Ru: np.ndarray) -> np.ndarray:
+        Ru_pinv = _pinv(Ru)
+        Rfp = np.hstack([Rf[:, :mi2] - (Rf[:, :mi2] @ Ru_pinv) @ Ru, Rf[:, mi2:]])
+        Wpp = np.hstack([Wp[:, :mi2] - (Wp[:, :mi2] @ Ru_pinv) @ Ru, Wp[:, mi2:]])
+        return (Rfp @ _pinv(Wpp)) @ Wp
+
+    Yf = R[(2 * m + l) * i :, :]
+    Wp = np.vstack([R[: m * i], R[2 * m * i : (2 * m + l) * i]])
+    Ru = R[m * i : 2 * m * i, :mi2]
+    Ob = _oblique(Yf, Wp, Ru)
+    UU, ss, _ = np.linalg.svd(Ob)
+    gam = UU[:, :n] * np.sqrt(ss[:n])
+    gamm = gam[: l * (i - 1)]
+    Yf_minus = R[(2 * m + l) * i + l :, :]
+    Wp_plus = np.vstack([R[: m * (i + 1)], R[2 * m * i : (2 * m + l) * i + l]])
+    Ru_minus = R[m * i + m : 2 * m * i, :mi2]
+    Obm = _oblique(Yf_minus, Wp_plus, Ru_minus)
+    Xi = _pinv(gam) @ Ob
+    Xip = _pinv(gamm) @ Obm
+    rhs = np.vstack([Xi, R[m * i : m * (i + 1), :]])
+    lhs = np.vstack([Xip, R[(2 * m + l) * i : (2 * m + l) * i + l, :]])
+    sol = lhs @ _pinv(rhs)
+    A = sol[:n, :n]
+    B = sol[:n, n : n + m]
+    C = sol[n : n + l, :n]
+    D = sol[n : n + l, n : n + m]
+    return A, B, C, D, ss

@@ -7,6 +7,7 @@ corresponding notebook in ``notebooks/identification``.
 from __future__ import annotations
 
 import itertools
+from collections.abc import Callable
 
 import numpy as np
 import pytest
@@ -14,6 +15,7 @@ import scipy.linalg
 import scipy.signal
 import scipy.signal as sig
 import scipy.stats
+from scipy import signal
 from scipy.linalg import solve_discrete_are
 from scipy.signal import dlsim
 
@@ -666,3 +668,113 @@ def test_moesp_noise_floor_order_siso_with_output_noise() -> None:
     s = ident.moesp(y, u, 10).singular_values
     assert ident.moesp_order_by_gap(s, 9) == 1          # dominant slow pole fools the gap rule
     assert ident.moesp_order_by_noise_floor(s, 9) == 2
+
+
+# ===========================================================================
+# 6. Past-output subspace identification (PO-MOESP and N4SID)  (replicates subspace_past_output.ipynb Section 6)
+# ===========================================================================
+SPO_TOL = 1e-10
+
+
+def _spo_markov(A: np.ndarray, B: np.ndarray, C: np.ndarray, D: np.ndarray, count: int = 8) -> np.ndarray:
+    out, M = [D], B
+    for _ in range(count):
+        out.append(C @ M)
+        M = A @ M
+    return np.vstack(out)
+
+
+def _spo_eig_err(A: np.ndarray, A_ref: np.ndarray) -> float:
+    return float(np.abs(np.sort_complex(np.linalg.eigvals(A)) - np.sort_complex(np.linalg.eigvals(A_ref))).max())
+
+
+def _spo_siso_true() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    p = servo_motor_rajg()
+    a1, a2 = p.a[1:]
+    b0, b1 = p.b
+    return np.array([[-a1, 1.0], [-a2, 0.0]]), np.array([[b0], [b1]]), np.array([[1.0, 0.0]]), np.zeros((1, 1))
+
+
+@pytest.fixture(scope="module")
+def spo_siso_data() -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(0)
+    u = prbs(1000, rng, n_bits=10)
+    return u, servo_motor_rajg().simulate(u)
+
+
+@pytest.fixture(scope="module")
+def spo_mimo_data() -> tuple[np.ndarray, np.ndarray]:
+    pm = electronic_board_mimo(1)
+    rng = np.random.default_rng(1)
+    u = np.column_stack([prbs(1000, rng, n_bits=10), prbs(1000, rng, n_bits=11)])
+    y, _ = simulate_state_space(pm.A, pm.B, pm.C, pm.D, u)
+    return u, y
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda u, y: ident.po_moesp(u, y, 3, 2, markov_rows=2, markov_cols=1),
+        lambda u, y: ident.po_moesp(u, y, 50, 2),
+        lambda u, y: ident.po_moesp(u, y, 50, 2, weighting="r32"),
+        lambda u, y: ident.n4sid(u, y, 10, 2),
+        lambda u, y: ident.n4sid(u, y, 50, 2),
+    ],
+)
+def test_spo_siso_noise_free_recovery(
+    spo_siso_data: tuple[np.ndarray, np.ndarray],
+    fn: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, ...]],
+) -> None:
+    u, y = spo_siso_data
+    ref = _spo_siso_true()
+    A, B, C, D, sv = fn(u, y)
+    assert _spo_eig_err(A, ref[0]) < SPO_TOL
+    assert np.abs(_spo_markov(A, B, C, D) - _spo_markov(*ref)).max() < SPO_TOL
+    assert sv[2] < 1e-10 * sv[0]
+
+
+@pytest.mark.parametrize("name", ["po_moesp", "n4sid"])
+def test_spo_mimo_noise_free_recovery(spo_mimo_data: tuple[np.ndarray, np.ndarray], name: str) -> None:
+    u, y = spo_mimo_data
+    pm = electronic_board_mimo(1)
+    A, B, C, D, _ = getattr(ident, name)(u, y, 10, 4)
+    assert _spo_eig_err(A, pm.A) < SPO_TOL
+    assert np.abs(_spo_markov(A, B, C, D) - _spo_markov(pm.A, pm.B, pm.C, pm.D)).max() < SPO_TOL
+
+
+def test_spo_frequency_response_matches_scipy(spo_mimo_data: tuple[np.ndarray, np.ndarray]) -> None:
+    u, y = spo_mimo_data
+    pm = electronic_board_mimo(1)
+    A, B, C, D, _ = ident.po_moesp(u, y, 10, 4)
+    w = np.logspace(-3, np.log10(np.pi), 100)
+    for r in range(2):
+        for c in range(2):
+            H = np.array([C[r] @ np.linalg.solve(np.exp(1j * wk) * np.eye(4) - A, B[:, c]) + D[r, c] for wk in w])
+            ref = signal.dlti(pm.A, pm.B[:, [c]], pm.C[[r], :], pm.D[[r], [c]].reshape(1, 1), dt=pm.ts)
+            _, H_ref = signal.dfreqresp(ref, w=w)
+            assert np.max(np.abs(H - H_ref) / np.abs(H_ref)) < SPO_TOL
+
+
+def test_spo_k3_original_hankel_raises(spo_siso_data: tuple[np.ndarray, np.ndarray]) -> None:
+    u, y = spo_siso_data
+    with pytest.raises(ValueError):
+        ident.po_moesp(u, y, 3, 2)
+
+
+def test_spo_monte_carlo_consistency_under_armax_noise() -> None:
+    p = servo_motor_rajg()
+    a_true = p.a[1:]
+    n_runs, n_samples = 15, 8000
+    coef = {"po": [], "n4": []}
+    for r in range(n_runs):
+        rng = np.random.default_rng(500 + r)
+        u = prbs(n_samples, rng, n_bits=10)
+        y = p.simulate(u, 0.01 * rng.standard_normal(n_samples))
+        coef["po"].append(np.poly(np.linalg.eigvals(ident.po_moesp(u, y, 10, 2, weighting="r32")[0])).real[1:])
+        coef["n4"].append(np.poly(np.linalg.eigvals(ident.n4sid(u, y, 10, 2)[0])).real[1:])
+    for c in coef.values():
+        c = np.array(c)
+        bias = c.mean(axis=0) - a_true
+        se = c.std(axis=0, ddof=1) / np.sqrt(n_runs)
+        assert np.all(np.abs(bias) < 4 * se + 1e-3)
+        assert np.all(np.abs(bias) < 0.02)
