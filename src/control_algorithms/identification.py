@@ -91,12 +91,24 @@ refined to machine precision by bisection (``scipy.linalg.expm`` only).
 :func:`step_info`, :func:`second_order_from_overshoot`,
 :func:`fit_second_order_overshoot`, :func:`fit_sopdt_mollenkamp`,
 :func:`fit_fopdt_smith`, :func:`pade_delay`, :func:`step_fit_metrics`.
+
+8. Polynomial NARX with forward orthogonal least squares
+--------------------------------------------------------
+Notebook ``polynomial_narx.ipynb``; sources ``identificação/narx/narx.m`` and
+``MQ_ident.m`` (option 3). A *term* (monomial) is a tuple of ``(signal, lag)``
+pairs with ``signal in {"y", "u"}`` and ``lag >= 1``; the constant term is
+``()``. For example ``(("y", 1), ("u", 1))`` is ``y(k-1) u(k-1)``.
+
+:data:`NarxTerm`, :func:`narx_terms`, :func:`narx_term_label`,
+:func:`narx_regressor`, :func:`narx_least_squares`, :func:`narx_simulate`,
+:func:`forward_ols_err`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from itertools import combinations_with_replacement
 from math import factorial
 
 import numpy as np
@@ -144,6 +156,13 @@ __all__ = [
     "fit_fopdt_smith",
     "pade_delay",
     "step_fit_metrics",
+    "NarxTerm",
+    "narx_terms",
+    "narx_term_label",
+    "narx_regressor",
+    "narx_least_squares",
+    "narx_simulate",
+    "forward_ols_err",
 ]
 
 
@@ -1942,3 +1961,233 @@ def step_fit_metrics(y: np.ndarray, y_hat: np.ndarray, dt: float) -> dict[str, f
         "rmse": float(np.sqrt(np.mean(e**2))),
         "fit": float(100.0 * (1.0 - np.linalg.norm(e) / np.linalg.norm(y - y.mean()))),
     }
+
+
+# ---------------------------------------------------------------------------
+# 8. Polynomial NARX with forward orthogonal least squares
+# ---------------------------------------------------------------------------
+NarxTerm = tuple[tuple[str, int], ...]
+
+
+def narx_terms(ny: int, nu: int, degree: int, include_constant: bool = True) -> list[NarxTerm]:
+    """Full polynomial dictionary of a NARX model.
+
+    Parameters
+    ----------
+    ny : int
+        Output lags ``y(k-1), ..., y(k-ny)``.
+    nu : int
+        Input lags ``u(k-1), ..., u(k-nu)``.
+    degree : int
+        Nonlinearity degree ``l`` (maximum total monomial degree).
+    include_constant : bool
+        Prepend the constant term ``()``.
+
+    Returns
+    -------
+    terms : list of NarxTerm, length ``M = (n + l)! / (n! l!)`` (``n = ny + nu``),
+        minus one if ``include_constant`` is False.
+    """
+    base = [("y", i) for i in range(1, ny + 1)] + [("u", j) for j in range(1, nu + 1)]
+    terms: list[NarxTerm] = [()] if include_constant else []
+    for d in range(1, degree + 1):
+        terms.extend(tuple(c) for c in combinations_with_replacement(base, d))
+    return terms
+
+
+def narx_term_label(term: NarxTerm) -> str:
+    """Readable label such as ``y(k-1)^2 u(k-1)`` (``"1"`` for the constant)."""
+    if not term:
+        return "1"
+    parts: list[str] = []
+    for factor in dict.fromkeys(term):
+        power = term.count(factor)
+        name = f"{factor[0]}(k-{factor[1]})"
+        parts.append(name if power == 1 else f"{name}^{power}")
+    return " ".join(parts)
+
+
+def _max_lag(terms: list[NarxTerm]) -> int:
+    return max((lag for term in terms for _, lag in term), default=0)
+
+
+def narx_regressor(
+    y: np.ndarray,
+    u: np.ndarray,
+    ny: int = 2,
+    nu: int = 2,
+    degree: int = 2,
+    terms: list[NarxTerm] | None = None,
+    include_constant: bool = True,
+) -> tuple[np.ndarray, list[NarxTerm]]:
+    """Polynomial NARX regressor matrix (monomial dictionary evaluated on data).
+
+    Past samples before ``k = 0`` are taken as zero, exactly like the
+    zero-padded first rows of ``PHI_n`` in ``narx.m``; drop the first
+    ``max_lag`` rows if that transient is unwanted.
+
+    Parameters
+    ----------
+    y, u : np.ndarray, shape (N,)
+        Output and input sequences.
+    ny, nu, degree : int
+        Dictionary size, used only when ``terms`` is None.
+    terms : list of NarxTerm, optional
+        Explicit term list (e.g. the 8 fixed terms of ``narx.m``).
+    include_constant : bool
+        Used only when ``terms`` is None.
+
+    Returns
+    -------
+    Phi : np.ndarray, shape (N, M)
+        ``Phi[k, m] = prod_{(s, l) in terms[m]} s(k - l)``.
+    terms : list of NarxTerm, length M
+    """
+    y = np.asarray(y, dtype=float).ravel()
+    u = np.asarray(u, dtype=float).ravel()
+    if terms is None:
+        terms = narx_terms(ny, nu, degree, include_constant)
+    n = y.size
+    lag_max = _max_lag(terms)
+    pad = {"y": np.concatenate([np.zeros(lag_max), y]), "u": np.concatenate([np.zeros(lag_max), u])}
+    Phi = np.ones((n, len(terms)))
+    for m, term in enumerate(terms):
+        for sig, lag in term:
+            Phi[:, m] *= pad[sig][lag_max - lag : lag_max - lag + n]
+    return Phi, list(terms)
+
+
+def narx_least_squares(Phi: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Least-squares NARX parameters ``theta = argmin ||y - Phi theta||_2``.
+
+    Parameters
+    ----------
+    Phi : np.ndarray, shape (N, M)
+    y : np.ndarray, shape (N,)
+
+    Returns
+    -------
+    theta : np.ndarray, shape (M,)
+        Minimum-norm solution if ``Phi`` is rank deficient.
+    """
+    theta, *_ = np.linalg.lstsq(np.asarray(Phi, float), np.asarray(y, float).ravel(), rcond=None)
+    return theta
+
+
+def narx_simulate(
+    theta: np.ndarray,
+    terms: list[NarxTerm],
+    u: np.ndarray,
+    y_init: np.ndarray | None = None,
+    n_init: int | None = None,
+    bound: float = 1e6,
+) -> np.ndarray:
+    """Free-run (simulation) output of a polynomial NARX model.
+
+    Parameters
+    ----------
+    theta : np.ndarray, shape (M,)
+    terms : list of NarxTerm, length M
+    u : np.ndarray, shape (N,)
+    y_init : np.ndarray, shape (n_init,), optional
+        Initial outputs ``y(0..n_init-1)`` (zeros by default, as in ``narx.m``).
+    n_init : int, optional
+        Number of initial samples held at ``y_init`` (default: maximum lag).
+    bound : float
+        Once ``|y_hat| > bound`` the remaining samples are set to NaN
+        (free-run divergence of an unstable model).
+
+    Returns
+    -------
+    y_hat : np.ndarray, shape (N,)
+    """
+    theta = np.asarray(theta, dtype=float).ravel()
+    u = np.asarray(u, dtype=float).ravel()
+    n = u.size
+    if n_init is None:
+        n_init = _max_lag(terms)
+    y_hat = np.zeros(n)
+    if y_init is not None:
+        y_hat[:n_init] = np.asarray(y_init, dtype=float).ravel()[:n_init]
+    sig = {"y": y_hat, "u": u}
+    for k in range(n_init, n):
+        acc = 0.0
+        for th, term in zip(theta, terms):
+            val = th
+            for s, lag in term:
+                val *= sig[s][k - lag] if k - lag >= 0 else 0.0
+            acc += val
+        if not np.isfinite(acc) or abs(acc) > bound:
+            y_hat[k:] = np.nan
+            break
+        y_hat[k] = acc
+    return y_hat
+
+
+def forward_ols_err(
+    Phi: np.ndarray,
+    y: np.ndarray,
+    n_terms: int | None = None,
+    rho: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Forward-regression orthogonal least squares with the error reduction ratio.
+
+    Greedy FROLS (Billings, Chen & Korenberg 1989): at each step every
+    remaining candidate is orthogonalised (modified Gram-Schmidt) against the
+    selected ones and the candidate with the largest
+    ``ERR = (w^T y)^2 / ((w^T w)(y^T y))`` is added.
+
+    Parameters
+    ----------
+    Phi : np.ndarray, shape (N, M)
+        Candidate regressor matrix.
+    y : np.ndarray, shape (N,)
+    n_terms : int, optional
+        Number of terms to select (default: until ``1 - sum(ERR) <= rho`` or
+        all ``M`` candidates).
+    rho : float
+        Stopping tolerance on the unexplained output energy ``1 - sum(ERR)``.
+
+    Returns
+    -------
+    selected : np.ndarray of int, shape (s,)
+        Column indices of ``Phi`` in selection order.
+    err : np.ndarray, shape (s,)
+        Error reduction ratio of each selected term.
+    theta : np.ndarray, shape (s,)
+        Parameters of the selected terms (back-substitution of ``A theta = g``).
+    """
+    P = np.asarray(Phi, dtype=float)
+    y = np.asarray(y, dtype=float).ravel()
+    n, m = P.shape
+    max_terms = m if n_terms is None else min(n_terms, m)
+    yy = float(y @ y)
+    W = np.zeros((n, max_terms))
+    A = np.eye(max_terms)
+    g = np.zeros(max_terms)
+    selected: list[int] = []
+    err: list[float] = []
+    Q = P.copy()  # candidates orthogonalised against the selected terms so far
+    for s in range(max_terms):
+        qq = np.einsum("ij,ij->j", Q, Q)
+        num = (Q.T @ y) ** 2
+        with np.errstate(divide="ignore", invalid="ignore"):
+            errs = np.where(qq > 1e-12 * max(qq.max(), 1.0), num / (qq * yy), -1.0)
+        errs[selected] = -1.0
+        j = int(np.argmax(errs))
+        if errs[j] < 0:
+            break
+        w = Q[:, j].copy()
+        for r in range(s):
+            A[r, s] = (W[:, r] @ P[:, j]) / (W[:, r] @ W[:, r])
+        W[:, s] = w
+        g[s] = (w @ y) / (w @ w)
+        selected.append(j)
+        err.append(float(errs[j]))
+        # Modified Gram-Schmidt: remove the new direction from all candidates.
+        Q = Q - np.outer(w, (w @ Q) / (w @ w))
+        if n_terms is None and 1.0 - sum(err) <= rho:
+            break
+    s = len(selected)
+    theta = np.linalg.solve(np.triu(A[:s, :s]), g[:s]) if s else np.zeros(0)
+    return np.array(selected, dtype=int), np.array(err), theta

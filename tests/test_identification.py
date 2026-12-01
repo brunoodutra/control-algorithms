@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Callable
+from math import comb
 
 import control
 import numpy as np
@@ -18,18 +19,20 @@ import scipy.signal as sig
 import scipy.stats
 from scipy import signal
 from scipy.linalg import solve_discrete_are
-from scipy.signal import dlsim
+from scipy.signal import dlsim, lfilter
 
 from control_algorithms import identification as ident
 from control_algorithms.plants import (
     StateSpacePlant,
     TransferFunctionPlant,
     armax_pulse_test_plant,
+    cstr_narx_input,
     drone_altitude,
     electronic_board_mimo,
     fopdt_test_plant,
     servo_motor_raj,
     servo_motor_rajg,
+    simulate_cstr,
     wood_berry_column,
 )
 from control_algorithms.utils import (
@@ -926,3 +929,112 @@ def test_step_fit_metrics_perfect_model() -> None:
     y = np.linspace(0.0, 1.0, 11)
     m = ident.step_fit_metrics(y, y, 0.1)
     assert m["iae"] == 0.0 and m["rmse"] == 0.0 and m["fit"] == 100.0
+
+
+# ===========================================================================
+# 8. Polynomial NARX with forward orthogonal least squares  (replicates polynomial_narx.ipynb Section 6)
+# ===========================================================================
+NARX_TRUE_MODEL = {
+    (): 0.2,
+    (("y", 1),): 0.5,
+    (("y", 2),): -0.2,
+    (("u", 1),): 0.6,
+    (("y", 1), ("u", 1)): 0.1,
+    (("y", 1), ("y", 1)): -0.08,
+    (("u", 2), ("u", 2)): -0.1,
+}
+NARX_M_TERMS = [
+    (("y", 1),), (("y", 2),), (("u", 1),), (("y", 1), ("y", 1)), (("y", 1), ("y", 2)),
+    (("y", 2), ("y", 2)), (("y", 1), ("u", 1)), (("y", 2), ("u", 1)),
+]
+NARX_ARX_TERMS = [(("y", 1),), (("y", 2),), (("u", 1),), (("u", 2),)]
+
+
+@pytest.fixture(scope="module")
+def narx_synthetic() -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(2024)
+    n = 600
+    u = rng.uniform(-1.0, 1.0, n)
+    y = np.zeros(n)
+    for k in range(n):
+        y1 = y[k - 1] if k >= 1 else 0.0
+        y2 = y[k - 2] if k >= 2 else 0.0
+        u1 = u[k - 1] if k >= 1 else 0.0
+        u2 = u[k - 2] if k >= 2 else 0.0
+        y[k] = 0.2 + 0.5 * y1 - 0.2 * y2 + 0.6 * u1 + 0.1 * y1 * u1 - 0.08 * y1**2 - 0.1 * u2**2
+    return y, u
+
+
+@pytest.mark.parametrize(("ny", "nu", "degree"), [(2, 1, 2), (2, 2, 2), (2, 2, 3), (3, 3, 3)])
+def test_narx_dictionary_size(ny: int, nu: int, degree: int) -> None:
+    assert len(ident.narx_terms(ny, nu, degree)) == comb(ny + nu + degree, degree)
+    assert len(ident.narx_terms(ny, nu, degree, include_constant=False)) == comb(ny + nu + degree, degree) - 1
+
+
+def test_narx_exact_recovery_true_and_full_dictionary(narx_synthetic: tuple[np.ndarray, np.ndarray]) -> None:
+    y, u = narx_synthetic
+    terms = list(NARX_TRUE_MODEL)
+    theta_true = np.array(list(NARX_TRUE_MODEL.values()))
+    phi, _ = ident.narx_regressor(y, u, terms=terms)
+    assert np.max(np.abs(ident.narx_least_squares(phi, y) - theta_true)) < 1e-10
+    phi_f, terms_f = ident.narx_regressor(y, u, 2, 2, 2)
+    expected = np.array([NARX_TRUE_MODEL.get(t, 0.0) for t in terms_f])
+    assert np.max(np.abs(ident.narx_least_squares(phi_f, y) - expected)) < 1e-10
+    y_sim = ident.narx_simulate(theta_true, terms, u, y_init=y[:2], n_init=2)
+    assert np.max(np.abs(y_sim - y)) < 1e-10
+
+
+def test_narx_forward_ols_err_recovers_structure(narx_synthetic: tuple[np.ndarray, np.ndarray]) -> None:
+    y, u = narx_synthetic
+    phi, terms = ident.narx_regressor(y, u, 2, 2, 3)
+    sel, err, theta = ident.forward_ols_err(phi, y, rho=1e-10)
+    sel_terms = [terms[i] for i in sel]
+    assert set(NARX_TRUE_MODEL) <= set(sel_terms)
+    assert abs(1.0 - err.sum()) < 1e-10
+    expected = np.array([NARX_TRUE_MODEL.get(t, 0.0) for t in sel_terms])
+    assert np.max(np.abs(theta - expected)) < 1e-10
+    assert np.max(np.abs(theta - ident.narx_least_squares(phi[:, sel], y))) < 1e-10
+    pruned = {t for t, th in zip(sel_terms, theta) if abs(th) > 1e-8}
+    assert pruned == set(NARX_TRUE_MODEL)
+
+
+def test_narx_cstr_regressor_and_free_run_match_matlab_loops() -> None:
+    u = cstr_narx_input(1200)
+    y, _ = simulate_cstr(u)
+    n = y.size
+    phi, _ = ident.narx_regressor(y, u, terms=NARX_M_TERMS)
+    rows = [np.zeros(8), np.array([y[0], 0, u[0], y[0] ** 2, 0, 0, y[0] * u[0], 0])]
+    for i in range(2, n):
+        rows.append(np.array([y[i - 1], y[i - 2], u[i - 1], y[i - 1] ** 2, y[i - 1] * y[i - 2],
+                              y[i - 2] ** 2, y[i - 1] * u[i - 1], y[i - 2] * u[i - 1]]))
+    assert np.array_equal(np.vstack(rows), phi)
+    theta = ident.narx_least_squares(phi, y)
+    ynl = np.zeros(n)
+    for k in range(3, n):
+        p = np.array([ynl[k - 1], ynl[k - 2], u[k - 1], ynl[k - 1] ** 2, ynl[k - 1] * ynl[k - 2],
+                      ynl[k - 2] ** 2, ynl[k - 1] * u[k - 1], ynl[k - 2] * u[k - 1]])
+        ynl[k] = p @ theta
+    assert np.max(np.abs(ident.narx_simulate(theta, NARX_M_TERMS, u, n_init=3) - ynl)) < 1e-12
+
+
+def test_narx_linear_special_case_matches_lfilter() -> None:
+    rng = np.random.default_rng(2024)
+    a_true, b_true = np.array([1.0, -1.5, 0.7]), np.array([0.0, 1.0, 0.5])
+    u = rng.standard_normal(400)
+    y = lfilter(b_true, a_true, u)
+    phi, _ = ident.narx_regressor(y, u, terms=NARX_ARX_TERMS)
+    theta = ident.narx_least_squares(phi, y)
+    assert np.max(np.abs(theta - np.array([1.5, -0.7, 1.0, 0.5]))) < 1e-10
+    y_sim = ident.narx_simulate(theta, NARX_ARX_TERMS, u, n_init=0)
+    assert np.max(np.abs(y_sim - y)) < 1e-10
+
+
+def test_narx_simulate_flags_divergence() -> None:
+    terms = [(("y", 1), ("y", 1)), ()]
+    y_hat = ident.narx_simulate(np.array([2.0, 1.0]), terms, np.zeros(50), bound=1e6)
+    assert np.isnan(y_hat[-1]) and np.isfinite(y_hat[:3]).all()
+
+
+def test_narx_term_label() -> None:
+    assert ident.narx_term_label(()) == "1"
+    assert ident.narx_term_label((("y", 1), ("y", 1), ("u", 2))) == "y(k-1)^2 u(k-2)"
