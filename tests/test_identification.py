@@ -6,6 +6,8 @@ corresponding notebook in ``notebooks/identification``.
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pytest
 import scipy.linalg
@@ -17,6 +19,7 @@ from scipy.signal import dlsim
 
 from control_algorithms import identification as ident
 from control_algorithms.plants import (
+    StateSpacePlant,
     TransferFunctionPlant,
     armax_pulse_test_plant,
     drone_altitude,
@@ -542,3 +545,124 @@ def test_ssls_order_selection_aic(ssls_servo_data: tuple[np.ndarray, np.ndarray,
     assert sel["aic"].shape == (4,) and sel["r2"].shape == (4, 1)
     assert int(sel["best_aic"]) > 1 and int(sel["best_aic_script"]) > 1
     assert sel["fit"][0, 0] < sel["fit"][1, 0]  # n = 1 (no derivative) is insufficient
+
+
+# ===========================================================================
+# 5. Ordinary MOESP subspace identification  (replicates subspace_moesp.ipynb Section 6)
+# ===========================================================================
+MOESP_W = np.linspace(0.0, np.pi, 500)
+
+
+def _moesp_eig_error(lam_hat: np.ndarray, lam_true: np.ndarray) -> float:
+    return float(min(np.abs(lam_hat[list(p)] - lam_true).max() for p in itertools.permutations(range(len(lam_hat)))))
+
+
+def _moesp_data(plant: StateSpacePlant, n_samples: int = 2000, seed: int = 2024) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    if plant.n_inputs == 2:
+        u = np.column_stack([prbs(n_samples, rng, n_bits=10), prbs(n_samples, rng, n_bits=11)])
+    else:
+        u = prbs(n_samples, rng, n_bits=10)
+    y, _ = simulate_state_space(plant.A, plant.B, plant.C, plant.D, u)
+    return y, u
+
+
+def test_moesp_block_hankel_definition_and_checks() -> None:
+    s = np.random.default_rng(3).standard_normal((3, 40))
+    H = ident.block_hankel(s, 6, 30)
+    assert H.shape == (18, 30)
+    for r in range(6):
+        for c in range(30):
+            assert np.array_equal(H[3 * r:3 * r + 3, c], s[:, r + c])
+    assert np.array_equal(H, ident.block_hankel(s.T, 6, 30))
+    assert ident.block_hankel(s, 6, 35).shape == (18, 35)
+    for i, j in [(-1, 5), (5, -1), (6, 36)]:
+        with pytest.raises(ValueError):
+            ident.block_hankel(s, i, j)
+
+
+def test_moesp_length_check() -> None:
+    with pytest.raises(ValueError):
+        ident.moesp(np.zeros((10, 1)), np.zeros((11, 1)), 3)
+
+
+def test_moesp_lq_factor() -> None:
+    y, u = _moesp_data(electronic_board_mimo(1))
+    res = ident.moesp(y, u, 10)
+    n_col = y.shape[0] - 10 + 1
+    W_data = np.vstack([ident.block_hankel(u.T, 10, n_col), ident.block_hankel(y.T, 10, n_col)]) / np.sqrt(n_col)
+    assert np.abs(res.L @ res.L.T - W_data @ W_data.T).max() < 1e-12
+    assert np.allclose(np.triu(res.L, 1), 0.0)
+
+
+@pytest.mark.parametrize("plant", [electronic_board_mimo(1), servo_motor_raj().to_state_space()], ids=["mimo", "siso"])
+def test_moesp_noise_free_invariants(plant: StateSpacePlant) -> None:
+    y, u = _moesp_data(plant)
+    res = ident.moesp(y, u, 10)
+    s = res.singular_values
+    n_max = 9 * plant.n_outputs
+    n_sel = ident.moesp_order_by_gap(s, n_max)
+    assert n_sel == plant.n_states
+    A, B, C, D = res.state_space(n_sel)
+    assert _moesp_eig_error(np.linalg.eigvals(A), np.linalg.eigvals(plant.A)) < 1e-10
+    h_hat = ident.markov_parameters(A, B, C, D, 50)
+    h_true = ident.markov_parameters(plant.A, plant.B, plant.C, plant.D, 50)
+    assert np.abs(h_hat - h_true).max() < 1e-10
+    G_hat = ident.frequency_response(A, B, C, D, MOESP_W)
+    G_true = ident.frequency_response(plant.A, plant.B, plant.C, plant.D, MOESP_W)
+    assert np.abs(G_hat - G_true).max() < 1e-10
+
+
+def test_moesp_cross_check_scipy() -> None:
+    servo_tf = servo_motor_raj()
+    plant = servo_tf.to_state_space()
+    y, u = _moesp_data(plant)
+    A, B, C, D = ident.moesp(y, u, 10).state_space(2)
+    _, g_hat = sig.dfreqresp(sig.dlti(A, B, C, D, dt=plant.ts), w=MOESP_W)
+    num = np.concatenate([servo_tf.b_full, np.zeros(len(servo_tf.a) - len(servo_tf.b_full))])
+    _, g_ref = sig.dfreqresp(sig.dlti(num, servo_tf.a, dt=plant.ts), w=MOESP_W)
+    assert np.abs(g_hat - g_ref).max() < 1e-10
+    G_lib = ident.frequency_response(A, B, C, D, MOESP_W)[:, 0, 0]
+    assert np.abs(G_lib - g_hat).max() < 1e-10
+
+
+def test_moesp_cross_check_control_mimo() -> None:
+    control = pytest.importorskip("control")
+    board = electronic_board_mimo(1)
+    y, u = _moesp_data(board)
+    A, B, C, D = ident.moesp(y, u, 10).state_space(4)
+    z = np.exp(1j * MOESP_W)
+    G_hat = control.ss(A, B, C, D, board.ts)(z)
+    G_ref = control.ss(board.A, board.B, board.C, board.D, board.ts)(z)
+    assert np.abs(G_hat - G_ref).max() < 1e-10
+
+
+def test_moesp_white_output_noise_consistency() -> None:
+    board = electronic_board_mimo(1)
+    rng = np.random.default_rng(5)
+    h_true = ident.markov_parameters(board.A, board.B, board.C, board.D, 50)
+    errors = []
+    for n_samples in (1000, 16000):
+        u = np.column_stack([prbs(n_samples, rng, n_bits=12), prbs(n_samples, rng, n_bits=13)])
+        y, _ = simulate_state_space(board.A, board.B, board.C, board.D, u)
+        y = y + white_noise(n_samples, rng, variance=(0.1 * y.std(axis=0)) ** 2)
+        A, B, C, D = ident.moesp(y, u, 10).state_space(4)
+        errors.append(np.abs(ident.markov_parameters(A, B, C, D, 50) - h_true).max())
+    assert errors[1] < errors[0]
+
+
+def test_moesp_order_bounds() -> None:
+    y, u = _moesp_data(electronic_board_mimo(1), n_samples=300)
+    res = ident.moesp(y, u, 3)
+    with pytest.raises(ValueError):
+        res.state_space(5)
+
+
+def test_moesp_noise_floor_order_siso_with_output_noise() -> None:
+    plant = servo_motor_raj().to_state_space()
+    y, u = _moesp_data(plant)
+    rng = np.random.default_rng(7)
+    y = y + white_noise(y.shape[0], rng, variance=(0.1 * y.std()) ** 2).reshape(-1, 1)
+    s = ident.moesp(y, u, 10).singular_values
+    assert ident.moesp_order_by_gap(s, 9) == 1          # dominant slow pole fools the gap rule
+    assert ident.moesp_order_by_noise_floor(s, 9) == 2

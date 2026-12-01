@@ -56,6 +56,18 @@ and ``SS_mq/kalman_stochastic_gain.m``.
 :func:`state_space_least_squares`, :func:`stochastic_kalman_gain`,
 :func:`kalman_one_step_predictor`, :func:`ss_quality_indices`,
 :func:`order_selection_aic`.
+
+5. Ordinary MOESP subspace identification
+-----------------------------------------
+Notebook ``subspace_moesp.ipynb``; sources ``SS_mq/blkhank.m`` and
+``identificação/ident_functions/moesp.m`` (Yi Cao, 2008, after Katayama 2005).
+:func:`block_hankel`, :func:`markov_parameters` and :func:`frequency_response`
+are shared with the past-output methods below.
+
+:func:`block_hankel`, :class:`MoespResult`, :func:`moesp`,
+:func:`moesp_state_space`, :func:`moesp_order_by_gap`,
+:func:`moesp_order_by_noise_floor`, :func:`markov_parameters`,
+:func:`frequency_response`.
 """
 
 from __future__ import annotations
@@ -85,6 +97,14 @@ __all__ = [
     "kalman_one_step_predictor",
     "ss_quality_indices",
     "order_selection_aic",
+    "block_hankel",
+    "MoespResult",
+    "moesp",
+    "moesp_state_space",
+    "moesp_order_by_gap",
+    "moesp_order_by_noise_floor",
+    "markov_parameters",
+    "frequency_response",
 ]
 
 
@@ -1085,3 +1105,207 @@ def order_selection_aic(
     result["best_aic"] = np.asarray(orders[int(np.argmin(result["aic"]))])
     result["best_aic_script"] = np.asarray(orders[int(np.argmin(result["aic_script"]))])
     return result
+
+
+# ---------------------------------------------------------------------------
+# 5. Ordinary MOESP subspace identification
+# ---------------------------------------------------------------------------
+def block_hankel(y: np.ndarray, i: int, j: int) -> np.ndarray:
+    """Block Hankel matrix with ``i`` block rows and ``j`` columns (``blkhank.m``).
+
+    Parameters
+    ----------
+    y : np.ndarray, shape (l, nd) or (nd, l)
+        Signal with ``l`` channels and ``nd`` samples. As in ``blkhank.m``, the
+        array is transposed when it has more rows than columns, so both the
+        channel-by-time and the time-by-channel layouts are accepted.
+    i : int
+        Number of block rows (must be non-negative).
+    j : int
+        Number of columns, ``0 <= j <= nd - i + 1``.
+
+    Returns
+    -------
+    H : np.ndarray, shape (l * i, j)
+        ``H[(k*l):(k+1)*l, c] = y[:, k + c]`` for ``k = 0..i-1``.
+
+    Raises
+    ------
+    ValueError
+        Same three checks as ``blkhank.m``: ``i < 0``, ``j < 0``, ``j > nd - i + 1``.
+    """
+    y = np.atleast_2d(np.asarray(y, dtype=float))
+    l, nd = y.shape
+    if nd < l:
+        y = y.T
+        l, nd = y.shape
+    if i < 0:
+        raise ValueError("block_hankel: i should be positive")
+    if j < 0:
+        raise ValueError("block_hankel: j should be positive")
+    if j > nd - i + 1:
+        raise ValueError("block_hankel: j too big")
+    H = np.zeros((l * i, j))
+    for k in range(i):
+        H[k * l:(k + 1) * l, :] = y[:, k:k + j]
+    return H
+
+
+@dataclass(frozen=True)
+class MoespResult:
+    """Output of :func:`moesp` (the ``ss`` score vector plus what ``ssmat`` needs).
+
+    Attributes
+    ----------
+    singular_values : np.ndarray, shape (d * ny,)
+        Singular values of ``L22`` (``ss`` in ``moesp.m``).
+    U1 : np.ndarray, shape (d * ny, d * ny)
+        Left singular vectors of ``L22``.
+    L : np.ndarray, shape (d * (nu + ny), d * (nu + ny))
+        Lower-triangular LQ factor of ``[U_f; Y_f] / sqrt(N)``.
+    d, nu, ny : int
+        Block rows, number of inputs, number of outputs.
+    """
+
+    singular_values: np.ndarray
+    U1: np.ndarray
+    L: np.ndarray
+    d: int
+    nu: int
+    ny: int
+
+    def state_space(self, n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """``[A, B, C, D] = ssfun(n)`` of ``moesp.m``; see :func:`moesp_state_space`."""
+        return moesp_state_space(self, n)
+
+
+def moesp(y: np.ndarray, u: np.ndarray, d: int) -> MoespResult:
+    """Ordinary MOESP: block Hankel data, LQ decomposition and SVD of ``L22``.
+
+    Parameters
+    ----------
+    y : np.ndarray, shape (N_data, ny) or (N_data,)
+        Measured outputs.
+    u : np.ndarray, shape (N_data, nu) or (N_data,)
+        Measured inputs.
+    d : int
+        Number of block rows (embedding dimension), larger than the order.
+
+    Returns
+    -------
+    MoespResult
+        Call ``.state_space(n)`` to obtain ``A, B, C, D``.
+    """
+    y = np.asarray(y, dtype=float)
+    u = np.asarray(u, dtype=float)
+    y = y.reshape(-1, 1) if y.ndim == 1 else y
+    u = u.reshape(-1, 1) if u.ndim == 1 else u
+    ndat, ny = y.shape
+    mdat, nu = u.shape
+    if ndat != mdat:
+        raise ValueError("Y and U have different length.")
+    n_col = ndat - d + 1
+    Yf = block_hankel(y.T, d, n_col) / np.sqrt(n_col)
+    Uf = block_hankel(u.T, d, n_col) / np.sqrt(n_col)
+    R = np.linalg.qr(np.vstack([Uf, Yf]).T, mode="r")
+    L = R.T
+    L22 = L[d * nu:, d * nu:]
+    U1, s, _ = np.linalg.svd(L22)
+    return MoespResult(singular_values=s, U1=U1, L=L, d=d, nu=nu, ny=ny)
+
+
+def moesp_state_space(res: MoespResult, n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extract ``A, B, C, D`` of order ``n`` exactly as ``ssmat`` in ``moesp.m``.
+
+    Parameters
+    ----------
+    res : MoespResult
+    n : int
+        Model order, ``1 <= n <= (d - 1) * ny``.
+
+    Returns
+    -------
+    A : np.ndarray, shape (n, n)
+    B : np.ndarray, shape (n, nu)
+    C : np.ndarray, shape (ny, n)
+    D : np.ndarray, shape (ny, nu)
+    """
+    d, nu, ny = res.d, res.nu, res.ny
+    if not 1 <= n <= (d - 1) * ny:
+        raise ValueError("n must satisfy 1 <= n <= (d - 1) * ny.")
+    s, U1, L = res.singular_values, res.U1, res.L
+    Ok = U1[:, :n] * np.sqrt(s[:n])
+    C = Ok[:ny, :]
+    A = np.linalg.lstsq(Ok[:ny * (d - 1), :], Ok[ny:, :], rcond=None)[0]
+    L1 = U1[:, n:].T
+    R11 = L[:d * nu, :d * nu]
+    R21 = L[d * nu:, :d * nu]
+    M1 = np.linalg.solve(R11.T, (L1 @ R21).T).T
+    m = ny * d - n
+    M = np.zeros((m * d, nu))
+    Lm = np.zeros((m * d, ny + n))
+    for k in range(1, d + 1):
+        M[(k - 1) * m:k * m, :] = M1[:, (k - 1) * nu:k * nu]
+        Lm[(k - 1) * m:k * m, :ny] = L1[:, (k - 1) * ny:k * ny]
+        Lm[(k - 1) * m:k * m, ny:] = L1[:, k * ny:] @ Ok[:d * ny - k * ny, :]
+    DB = np.linalg.lstsq(Lm, M, rcond=None)[0]
+    return A, DB[ny:, :], C, DB[:ny, :]
+
+
+def moesp_order_by_gap(singular_values: np.ndarray, n_max: int) -> int:
+    """Order at the largest ratio ``sigma_i / sigma_{i+1}``, ``i = 1..n_max``.
+
+    Parameters
+    ----------
+    singular_values : np.ndarray, shape (r,), r > n_max
+    n_max : int
+        Largest admissible order, ``(d - 1) * ny``.
+    """
+    s = np.maximum(np.asarray(singular_values, dtype=float), np.finfo(float).tiny)
+    return int(np.argmax(np.log(s[:n_max] / s[1:n_max + 1]))) + 1
+
+
+def moesp_order_by_noise_floor(singular_values: np.ndarray, n_max: int, kappa: float = 1.25) -> int:
+    """Number of singular values above ``kappa`` times the noise floor.
+
+    The floor is the median of the trailing half of the spectrum; with white
+    output noise the ``d*ny - n`` noise singular values all tend to ``sigma_v``.
+
+    Parameters
+    ----------
+    singular_values : np.ndarray, shape (r,)
+    n_max : int
+        Largest admissible order, ``(d - 1) * ny``.
+    kappa : float, default 1.25
+    """
+    s = np.asarray(singular_values, dtype=float)
+    floor = np.median(s[s.size // 2:])
+    return int(np.sum(s[:n_max] > kappa * floor))
+
+
+def markov_parameters(A: np.ndarray, B: np.ndarray, C: np.ndarray, D: np.ndarray, n_terms: int) -> np.ndarray:
+    """Impulse-response (Markov) parameters ``h_0 = D``, ``h_k = C A^{k-1} B``.
+
+    Returns
+    -------
+    h : np.ndarray, shape (n_terms, ny, nu)
+    """
+    h = np.zeros((n_terms, C.shape[0], B.shape[1]))
+    h[0] = D
+    Ak_B = B.copy()
+    for k in range(1, n_terms):
+        h[k] = C @ Ak_B
+        Ak_B = A @ Ak_B
+    return h
+
+
+def frequency_response(A: np.ndarray, B: np.ndarray, C: np.ndarray, D: np.ndarray, w: np.ndarray) -> np.ndarray:
+    """``G(e^{jw}) = C (e^{jw} I - A)^{-1} B + D`` on normalized frequencies ``w`` [rad/sample].
+
+    Returns
+    -------
+    G : np.ndarray, shape (len(w), ny, nu), complex
+    """
+    n = A.shape[0]
+    eye = np.eye(n)
+    return np.array([C @ np.linalg.solve(np.exp(1j * wk) * eye - A, B) + D for wk in np.asarray(w)])
