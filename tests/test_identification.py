@@ -9,6 +9,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Callable
 
+import control
 import numpy as np
 import pytest
 import scipy.linalg
@@ -26,6 +27,7 @@ from control_algorithms.plants import (
     armax_pulse_test_plant,
     drone_altitude,
     electronic_board_mimo,
+    fopdt_test_plant,
     servo_motor_raj,
     servo_motor_rajg,
     wood_berry_column,
@@ -39,6 +41,7 @@ from control_algorithms.utils import (
     simulate_miso_difference_equation,
     simulate_state_space,
     ss_to_tf,
+    step_response_continuous,
     white_noise,
 )
 
@@ -778,3 +781,148 @@ def test_spo_monte_carlo_consistency_under_armax_noise() -> None:
         se = c.std(axis=0, ddof=1) / np.sqrt(n_runs)
         assert np.all(np.abs(bias) < 4 * se + 1e-3)
         assert np.all(np.abs(bias) < 0.02)
+
+
+# ===========================================================================
+# 7. Step-response (characteristic-point) identification -- FOPDT / SOPDT  (replicates fopdt_step_response.ipynb Section 6)
+# ===========================================================================
+STEP_H = 0.01
+STEP_VARIANTS = ["default", "second_order_lag_delay", "underdamped_delay", "third_order_lag_delay", "third_order_lag"]
+
+
+def _step_grid(t_end: float) -> np.ndarray:
+    return np.arange(0.0, t_end + STEP_H / 2, STEP_H)
+
+
+def test_step_evaluators_match_scipy_step() -> None:
+    for name in STEP_VARIANTS:
+        p = fopdt_test_plant(name)
+        t = _step_grid(30.0)
+        step, _ = ident.continuous_step_evaluators(p.num, p.den, p.delay)
+        y = np.array([step(tk) for tk in t])
+        k0 = int(round(p.delay / STEP_H))
+        _, y_ref = sig.step((p.num, p.den), T=t)
+        y_ref = np.concatenate([np.zeros(k0), y_ref[: t.size - k0]])
+        assert np.max(np.abs(y - y_ref)) < 1e-9
+
+
+@pytest.mark.parametrize("name", STEP_VARIANTS)
+def test_step_info_matches_control(name: str) -> None:
+    p = fopdt_test_plant(name)
+    t = _step_grid(150.0 if "third" in name else 30.0)
+    y = step_response_continuous(p.num, p.den, t, p.delay)
+    mine = ident.step_info(t, y)
+    ref = control.step_info(y, T=t)
+    pairs = {"rise_time": "RiseTime", "settling_time": "SettlingTime", "peak": "Peak",
+             "peak_time": "PeakTime", "overshoot": "Overshoot"}
+    for k, v in pairs.items():
+        assert abs(mine[k] - ref[v]) < 1e-12
+
+
+@pytest.mark.parametrize("delay", [0.0, 1.0])
+def test_step_second_order_exact_recovery(delay: float) -> None:
+    p = fopdt_test_plant("underdamped_delay")
+    t = _step_grid(40.0)
+    step, imp = ident.continuous_step_evaluators(p.num, p.den, delay)
+    y = step_response_continuous(p.num, p.den, t, delay)
+    info = ident.step_info(t, y, y_final=2.0 / 9.0, response=step, impulse=imp)
+    zeta, wn = ident.second_order_from_overshoot(info["overshoot"], info["peak_time"] - delay)
+    assert abs(zeta - 0.2) < 1e-10 and abs(wn - 3.0) < 1e-10
+    if delay == 0.0:
+        fit = ident.fit_second_order_overshoot(t, y, y_final=2.0 / 9.0, response=step, impulse=imp)
+        assert max(abs(fit["zeta"] - 0.2), abs(fit["omega_n"] - 3.0), abs(fit["gain"] - 2.0 / 9.0)) < 1e-10
+
+
+def test_step_second_order_monotone_raises() -> None:
+    with pytest.raises(ValueError):
+        ident.second_order_from_overshoot(0.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    "num, den, delay, truth, t_end",
+    [
+        ([1.7], [3.0, 1.0], 1.234, (1.7, 3.0, 1.234), 60.0),
+        (None, None, None, (12.8, 16.7, 1.0), 200.0),
+    ],
+)
+def test_step_smith_exact_recovery(
+    num: list[float] | None,
+    den: list[float] | None,
+    delay: float | None,
+    truth: tuple[float, float, float],
+    t_end: float,
+) -> None:
+    if num is None:
+        g = wood_berry_column().elements[0][0]
+        num, den, delay = g.num, g.den, g.delay
+    t = _step_grid(t_end)
+    y = step_response_continuous(num, den, t, delay)
+    step, _ = ident.continuous_step_evaluators(num, den, delay)
+    fit = ident.fit_fopdt_smith(t, y, y_final=truth[0], response=step)
+    err = np.max(np.abs(np.array([fit["gain"], fit["tau"], fit["theta"]]) - np.array(truth)))
+    assert err < 1e-10
+
+
+def test_step_mollenkamp_reproduces_script_on_default_plant() -> None:
+    p = fopdt_test_plant("default")
+    t = _step_grid(30.0)
+    y = step_response_continuous(p.num, p.den, t, p.delay)
+    fit = ident.fit_sopdt_mollenkamp(t, y)
+    # previous-sample crossings on the 0.01 s grid
+    assert (fit["t1"], fit["t2"], fit["t3"]) == pytest.approx((0.54, 1.09, 1.91), abs=1e-12)
+    x = (1.09 - 0.54) / (1.91 - 0.54)
+    zeta = (0.085 - 5.547 * (0.475 - x) ** 2) / (x - 0.356)
+    wn = (2.6 * zeta - 0.6) / (1.91 - 0.54)
+    theta = 1.09 - 0.922 * 1.66**zeta / wn
+    assert fit["zeta"] == pytest.approx(zeta, abs=1e-12)
+    assert fit["omega_n"] == pytest.approx(wn, abs=1e-12)
+    assert fit["theta"] == pytest.approx(theta, abs=1e-12)
+    assert fit["tau1"] * fit["tau2"] == pytest.approx(1.0 / wn**2, rel=1e-12)
+    assert fit["tau1"] + fit["tau2"] == pytest.approx(2.0 * zeta / wn, rel=1e-12)
+
+
+def test_step_mollenkamp_overshoot_override_exact_zeta() -> None:
+    K, zeta, wn, theta = 1.5, 0.5, 2.0, 0.7
+    num, den = [K * wn**2], [1.0, 2 * zeta * wn, wn**2]
+    t = _step_grid(40.0)
+    y = step_response_continuous(num, den, t, theta)
+    step, imp = ident.continuous_step_evaluators(num, den, theta)
+    fit = ident.fit_sopdt_mollenkamp(t, y, y_final=K, response=step, impulse=imp)
+    assert abs(fit["zeta"] - zeta) < 1e-10
+    assert abs(fit["omega_n"] - wn) / wn < 0.05
+    assert abs(fit["theta"] - theta) < 0.05
+
+
+def test_step_mollenkamp_textbook_constant_overdamped() -> None:
+    tau1, tau2, theta, K = 4.0, 1.5, 2.0, 0.8
+    num, den = [K], [tau1 * tau2, tau1 + tau2, 1.0]
+    t = _step_grid(60.0)
+    y = step_response_continuous(num, den, t, theta)
+    step, _ = ident.continuous_step_evaluators(num, den, theta)
+    fit = ident.fit_sopdt_mollenkamp(t, y, y_final=K, response=step, zeta_constant=0.0805)
+    zeta_true = (tau1 + tau2) / (2 * np.sqrt(tau1 * tau2))
+    assert abs(fit["zeta"] - zeta_true) < 0.01
+    assert abs(fit["theta"] - theta) < 0.05
+
+
+@pytest.mark.parametrize("order", range(1, 7))
+def test_step_pade_matches_control(order: int) -> None:
+    for theta in (0.5, 1.0, 2.45):
+        n_mine, d_mine = ident.pade_delay(theta, order)
+        n_ref, d_ref = control.pade(theta, order)
+        n_ref, d_ref = np.asarray(n_ref) / d_ref[0], np.asarray(d_ref) / d_ref[0]
+        assert np.max(np.abs(n_mine - n_ref) / np.maximum(1.0, np.abs(n_ref))) < 1e-12
+        assert np.max(np.abs(d_mine - d_ref) / np.maximum(1.0, np.abs(d_ref))) < 1e-12
+
+
+def test_step_crossing_time_rules() -> None:
+    t = np.array([0.0, 1.0, 2.0, 3.0])
+    y = np.array([0.0, 0.2, 0.6, 1.0])
+    assert ident.crossing_time(t, y, 0.4, "previous_sample") == 1.0
+    assert ident.crossing_time(t, y, 0.4, "linear") == pytest.approx(1.5)
+
+
+def test_step_fit_metrics_perfect_model() -> None:
+    y = np.linspace(0.0, 1.0, 11)
+    m = ident.step_fit_metrics(y, y, 0.1)
+    assert m["iae"] == 0.0 and m["rmse"] == 0.0 and m["fit"] == 100.0

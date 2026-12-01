@@ -77,14 +77,32 @@ Notebook ``subspace_past_output.ipynb``; sources ``SS_mq/estados.m`` /
 Algorithm 1 with state sequences). Both use :func:`block_hankel`.
 
 :func:`po_moesp`, :func:`n4sid`.
+
+7. Step-response (characteristic-point) identification -- FOPDT / SOPDT
+-----------------------------------------------------------------------
+Notebook ``fopdt_step_response.ipynb``; source ``identificação/FOPDT_molekamp.m``.
+``stepinfo`` metrics from samples, ``zeta``/``omega_n`` from overshoot and peak
+time, Mollenkamp three-point SOPDT fit, Smith two-point FOPDT fit, Pade
+approximation of the dead time and fit metrics. When continuous evaluators of
+the response are passed (``response``/``impulse``), characteristic times are
+refined to machine precision by bisection (``scipy.linalg.expm`` only).
+
+:func:`continuous_step_evaluators`, :func:`bisect_root`, :func:`crossing_time`,
+:func:`step_info`, :func:`second_order_from_overshoot`,
+:func:`fit_second_order_overshoot`, :func:`fit_sopdt_mollenkamp`,
+:func:`fit_fopdt_smith`, :func:`pade_delay`, :func:`step_fit_metrics`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from math import factorial
 
 import numpy as np
+from scipy.linalg import expm
+
+from control_algorithms.utils.simulate import tf_to_ss
 
 __all__ = [
     "arx_regressor",
@@ -116,6 +134,16 @@ __all__ = [
     "frequency_response",
     "po_moesp",
     "n4sid",
+    "continuous_step_evaluators",
+    "bisect_root",
+    "crossing_time",
+    "step_info",
+    "second_order_from_overshoot",
+    "fit_second_order_overshoot",
+    "fit_sopdt_mollenkamp",
+    "fit_fopdt_smith",
+    "pade_delay",
+    "step_fit_metrics",
 ]
 
 
@@ -1482,3 +1510,435 @@ def n4sid(
     C = sol[n : n + l, :n]
     D = sol[n : n + l, n : n + m]
     return A, B, C, D, ss
+
+
+# ---------------------------------------------------------------------------
+# 7. Step-response (characteristic-point) identification -- FOPDT / SOPDT
+# ---------------------------------------------------------------------------
+SMITH_LEVELS: tuple[float, float] = (1.0 - np.exp(-1.0 / 3.0), 1.0 - np.exp(-1.0))
+MOLLENKAMP_LEVELS: tuple[float, float, float] = (0.15, 0.45, 0.75)
+
+
+Scalar = Callable[[float], float]
+
+
+def continuous_step_evaluators(
+    num: np.ndarray, den: np.ndarray, delay: float = 0.0
+) -> tuple[Scalar, Scalar]:
+    """Exact pointwise step and impulse responses of ``num/den e^{-delay s}``.
+
+    ``y(t) = C (int_0^{t-delay} e^{A s} ds) B + D`` and
+    ``h(t) = C e^{A (t-delay)} B`` (``t >= delay``, zero before), evaluated with
+    the block exponential ``expm([[A, B], [0, 0]] tau)``.
+
+    Parameters
+    ----------
+    num : np.ndarray, shape (m + 1,)
+        Strictly proper numerator (``m < n``), descending powers of ``s``.
+    den : np.ndarray, shape (n + 1,)
+    delay : float, default 0
+
+    Returns
+    -------
+    step, impulse : callable float -> float
+    """
+    A, B, C, D = tf_to_ss(num, den)
+    n = A.shape[0]
+    M = np.zeros((n + 1, n + 1))
+    M[:n, :n] = A
+    M[:n, n:] = B
+
+    def step(t: float) -> float:
+        tau = t - delay
+        if tau <= 0.0:
+            return 0.0
+        E = expm(M * tau)
+        return float((C @ E[:n, n:])[0, 0] + D[0, 0])
+
+    def impulse(t: float) -> float:
+        tau = t - delay
+        if tau < 0.0:
+            return 0.0
+        return float((C @ expm(A * tau) @ B)[0, 0])
+
+    return step, impulse
+
+
+def bisect_root(fun: Scalar, a: float, b: float, max_iter: int = 200) -> float:
+    """Root of ``fun`` in ``[a, b]`` (sign change required) by bisection to machine precision.
+
+    Parameters
+    ----------
+    fun : callable float -> float
+    a, b : float
+        Bracket with ``fun(a) * fun(b) <= 0``.
+    max_iter : int, default 200
+
+    Returns
+    -------
+    float
+    """
+    fa = fun(a)
+    if fa == 0.0:
+        return float(a)
+    if fa * fun(b) > 0:
+        raise ValueError("bisect_root needs a sign change on [a, b].")
+    for _ in range(max_iter):
+        m = 0.5 * (a + b)
+        if m <= a or m >= b:
+            break
+        fm = fun(m)
+        if fm == 0.0:
+            return float(m)
+        if fa * fm < 0:
+            b = m
+        else:
+            a, fa = m, fm
+    return float(0.5 * (a + b))
+
+
+def crossing_time(
+    t: np.ndarray,
+    y: np.ndarray,
+    level: float,
+    method: str = "linear",
+    response: Scalar | None = None,
+) -> float:
+    """First time a sampled (rising) response exceeds ``level``.
+
+    Parameters
+    ----------
+    t : np.ndarray, shape (N,)
+        Increasing time grid.
+    y : np.ndarray, shape (N,)
+        Response samples.
+    level : float
+        Crossing level (same units as ``y``).
+    method : {"linear", "previous_sample"}
+        ``"linear"`` interpolates between the bracketing samples.
+        ``"previous_sample"`` reproduces ``FOPDT_molekamp.m``:
+        ``i = find(y > Y); t(i(1) - 1)`` (or ``t(i(1))`` when ``i(1) = 1``).
+    response : callable, optional
+        Continuous step response; if given, the crossing is refined by
+        bisection between the two bracketing samples (``method`` ignored).
+
+    Returns
+    -------
+    float
+    """
+    t = np.asarray(t, dtype=float)
+    y = np.asarray(y, dtype=float)
+    above = np.nonzero(y > level)[0]
+    if above.size == 0:
+        raise ValueError(f"The response never exceeds level {level:.6g}.")
+    i = int(above[0])
+    if response is not None and i > 0:
+        return bisect_root(lambda tt: response(tt) - level, float(t[i - 1]), float(t[i]))
+    if method == "previous_sample":
+        return float(t[i - 1] if i > 0 else t[i])
+    if method != "linear":
+        raise ValueError("method must be 'linear' or 'previous_sample'.")
+    if i == 0:
+        return float(t[0])
+    return float(t[i - 1] + (level - y[i - 1]) * (t[i] - t[i - 1]) / (y[i] - y[i - 1]))
+
+
+def step_info(
+    t: np.ndarray,
+    y: np.ndarray,
+    y_final: float | None = None,
+    settling_threshold: float = 0.02,
+    rise_limits: tuple[float, float] = (0.1, 0.9),
+    response: Scalar | None = None,
+    impulse: Scalar | None = None,
+) -> dict[str, float]:
+    """Step-response characteristics (MATLAB ``stepinfo`` conventions, sample based).
+
+    Parameters
+    ----------
+    t : np.ndarray, shape (N,)
+    y : np.ndarray, shape (N,)
+        Step response starting from rest (``y(0) = 0``).
+    y_final : float, optional
+        Steady-state value; defaults to ``y[-1]``.
+    settling_threshold : float, default 0.02
+    rise_limits : tuple of float, default (0.1, 0.9)
+    response, impulse : callable, optional
+        Continuous step/impulse responses. If both are given and the response
+        overshoots, the peak time is refined by bisection on ``h(t) = 0``
+        between the samples around the discrete maximum and the peak value is
+        evaluated there (rise/settling times stay sample based, as in MATLAB).
+
+    Returns
+    -------
+    dict
+        ``rise_time``, ``settling_time``, ``peak``, ``peak_time``,
+        ``overshoot`` [%], ``steady_state``.
+    """
+    t = np.asarray(t, dtype=float)
+    y = np.asarray(y, dtype=float)
+    yf = float(y[-1] if y_final is None else y_final)
+    sgn = np.sign(yf)
+    i_lo = int(np.nonzero(sgn * (y - rise_limits[0] * yf) >= 0)[0][0])
+    i_hi = int(np.nonzero(sgn * (y - rise_limits[1] * yf) >= 0)[0][0])
+    outside = np.nonzero(np.abs(y / yf - 1.0) >= settling_threshold)[0]
+    settled = 0 if outside.size == 0 else int(outside[-1]) + 1
+    settling_time = float(t[settled]) if settled < t.size else float("nan")
+    k_peak = int(np.argmax(np.abs(y)))
+    peak, peak_time = float(abs(y[k_peak])), float(t[k_peak])
+    if response is not None and impulse is not None and 0 < k_peak < t.size - 1:
+        a, b = float(t[k_peak - 1]), float(t[k_peak + 1])
+        if impulse(a) * impulse(b) <= 0:  # interior peak (monotone responses are left as sampled)
+            peak_time = bisect_root(impulse, a, b)
+            peak = abs(response(peak_time))
+    excess = peak - abs(yf)
+    overshoot = float(100.0 * excess / abs(yf)) if excess > 0 else 0.0
+    return {
+        "rise_time": float(t[i_hi] - t[i_lo]),
+        "settling_time": settling_time,
+        "peak": peak,
+        "peak_time": peak_time,
+        "overshoot": overshoot,
+        "steady_state": yf,
+    }
+
+
+def second_order_from_overshoot(overshoot: float, peak_time: float) -> tuple[float, float]:
+    """Damping ratio and natural frequency from percent overshoot and peak time.
+
+    ``zeta = |ln M_p| / sqrt(pi^2 + ln^2 M_p)``, ``omega_n = pi / (t_p sqrt(1 - zeta^2))``
+    with ``M_p = overshoot / 100``. Valid only for underdamped responses
+    (``overshoot > 0``).
+
+    Parameters
+    ----------
+    overshoot : float
+        Percent overshoot (> 0).
+    peak_time : float
+        Time of the first peak [s].
+
+    Returns
+    -------
+    zeta, omega_n : float
+    """
+    if overshoot <= 0:
+        raise ValueError("Overshoot must be positive (underdamped response).")
+    log_mp = np.log(overshoot / 100.0)
+    zeta = float(abs(log_mp) / np.sqrt(np.pi**2 + log_mp**2))
+    omega_n = float(np.pi / (peak_time * np.sqrt(1.0 - zeta**2)))
+    return zeta, omega_n
+
+
+def fit_second_order_overshoot(
+    t: np.ndarray,
+    y: np.ndarray,
+    u_final: float = 1.0,
+    y_final: float | None = None,
+    response: Scalar | None = None,
+    impulse: Scalar | None = None,
+) -> dict[str, object]:
+    """Second-order model ``K wn^2 / (s^2 + 2 zeta wn s + wn^2)`` from ``stepinfo`` (``G_est1``).
+
+    Parameters
+    ----------
+    t, y : np.ndarray, shape (N,)
+        Step response.
+    u_final : float, default 1
+        Step amplitude.
+    y_final : float, optional
+        Steady state (default ``y[-1]``).
+    response, impulse : callable, optional
+        Passed to :func:`step_info` for an exact peak.
+
+    Returns
+    -------
+    dict
+        ``gain``, ``zeta``, ``omega_n``, ``num`` (1,), ``den`` (3,), ``delay`` (0).
+    """
+    info = step_info(t, y, y_final=y_final, response=response, impulse=impulse)
+    zeta, wn = second_order_from_overshoot(info["overshoot"], info["peak_time"])
+    gain = info["steady_state"] / u_final
+    return {
+        "gain": gain,
+        "zeta": zeta,
+        "omega_n": wn,
+        "num": np.array([gain * wn**2]),
+        "den": np.array([1.0, 2.0 * zeta * wn, wn**2]),
+        "delay": 0.0,
+    }
+
+
+def fit_sopdt_mollenkamp(
+    t: np.ndarray,
+    y: np.ndarray,
+    u_final: float = 1.0,
+    crossing: str = "previous_sample",
+    zeta_constant: float = 0.085,
+    overshoot_tol: float = 1e-9,
+    y_final: float | None = None,
+    response: Scalar | None = None,
+    impulse: Scalar | None = None,
+) -> dict[str, object]:
+    """Mollenkamp three-point SOPDT fit, exactly as in ``FOPDT_molekamp.m``.
+
+    ``x = (t2 - t1)/(t3 - t1)`` with ``t1, t2, t3`` the 15/45/75 % times,
+    ``zeta = (c0 - 5.547 (0.475 - x)^2) / (x - 0.356)`` (script: ``c0 = 0.085``;
+    Smith & Corripio print ``0.0805``). If ``zeta < 1`` the script replaces it by
+    the overshoot formula; ``f2 = 0.708 * 2.811^zeta`` (``zeta < 1``) or
+    ``2.6 zeta - 0.6``; ``wn = f2/(t3 - t1)``; ``f3 = 0.922 * 1.66^zeta``;
+    ``theta = t2 - f3/wn``; model ``K/((tau1 s+1)(tau2 s+1)) e^{-|theta| s}``
+    (``zeta >= 1``) or ``K wn^2/(s^2 + 2 zeta wn s + wn^2) e^{-|theta| s}``.
+
+    Parameters
+    ----------
+    t, y : np.ndarray, shape (N,)
+        Step response from rest; ``y[-1]`` must be the steady state.
+    u_final : float, default 1
+    crossing : {"previous_sample", "linear"}
+        Crossing-time rule (see :func:`crossing_time`).
+    zeta_constant : float, default 0.085
+    overshoot_tol : float, default 1e-9
+        Relative overshoot below which the response is treated as monotone;
+        the overshoot replacement is then skipped (the script would produce
+        ``log(0)`` = NaN).
+    y_final : float, optional
+        Steady state (default ``y[-1]``, i.e. MATLAB ``y(end)``).
+    response, impulse : callable, optional
+        Continuous responses: crossing times and the peak are refined by bisection.
+
+    Returns
+    -------
+    dict
+        ``t1, t2, t3, x, zeta_correlation, zeta, f2, f3, omega_n, theta,
+        gain, tau1, tau2`` (``nan`` if underdamped), ``num``, ``den``, ``delay``.
+    """
+    t = np.asarray(t, dtype=float)
+    y = np.asarray(y, dtype=float)
+    yf = float(y[-1] if y_final is None else y_final)
+    peak = step_info(t, y, y_final=yf, response=response, impulse=impulse)["peak"]
+    mp = (peak - yf) / yf
+    t1, t2, t3 = (crossing_time(t, y, p * yf, crossing, response) for p in MOLLENKAMP_LEVELS)
+    x = (t2 - t1) / (t3 - t1)
+    zeta_corr = (zeta_constant - 5.547 * (0.475 - x) ** 2) / (x - 0.356)
+    zeta = zeta_corr
+    if zeta < 1.0:
+        if mp > overshoot_tol:
+            zeta = abs(np.log(mp)) / np.sqrt(np.pi**2 + np.log(mp) ** 2)
+        f2 = 0.708 * 2.811**zeta
+    else:
+        f2 = 2.6 * zeta - 0.6
+    wn = f2 / (t3 - t1)
+    f3 = 0.922 * 1.66**zeta
+    theta = t2 - f3 / wn
+    gain = yf / u_final
+    if zeta >= 1.0:
+        root = np.sqrt(zeta**2 - 1.0)
+        tau1, tau2 = (zeta + root) / wn, (zeta - root) / wn
+        num = np.array([gain])
+        den = np.array([tau1 * tau2, tau1 + tau2, 1.0])
+    else:
+        tau1 = tau2 = float("nan")
+        num = np.array([gain * wn**2])
+        den = np.array([1.0, 2.0 * zeta * wn, wn**2])
+    return {
+        "t1": t1, "t2": t2, "t3": t3, "x": x,
+        "zeta_correlation": float(zeta_corr), "zeta": float(zeta),
+        "f2": float(f2), "f3": float(f3), "omega_n": float(wn), "theta": float(theta),
+        "gain": gain, "tau1": float(tau1), "tau2": float(tau2),
+        "num": num, "den": den, "delay": float(abs(theta)),
+    }
+
+
+def fit_fopdt_smith(
+    t: np.ndarray,
+    y: np.ndarray,
+    u_final: float = 1.0,
+    crossing: str = "linear",
+    levels: tuple[float, float] = SMITH_LEVELS,
+    y_final: float | None = None,
+    response: Scalar | None = None,
+) -> dict[str, object]:
+    """Smith two-point FOPDT fit ``K e^{-theta s}/(tau s + 1)``.
+
+    ``t_a`` and ``t_b`` are the times at ``1 - e^{-1/3}`` (28.3 %) and
+    ``1 - e^{-1}`` (63.2 %) of the final value; ``tau = 1.5 (t_b - t_a)``,
+    ``theta = t_b - tau``. Exact for an FOPDT response.
+
+    Parameters
+    ----------
+    t, y : np.ndarray, shape (N,)
+    u_final : float, default 1
+    crossing : {"linear", "previous_sample"}
+    levels : tuple of float
+        Fractions of the final value (defaults: exact ``1 - e^{-1/3}``, ``1 - e^{-1}``).
+    y_final : float, optional
+        Steady state (default ``y[-1]``).
+    response : callable, optional
+        Continuous step response for bisection-refined crossing times.
+
+    Returns
+    -------
+    dict
+        ``t_a, t_b, gain, tau, theta, num, den, delay``.
+    """
+    yf = float(np.asarray(y, dtype=float)[-1] if y_final is None else y_final)
+    t_a = crossing_time(t, y, levels[0] * yf, crossing, response)
+    t_b = crossing_time(t, y, levels[1] * yf, crossing, response)
+    tau = 1.5 * (t_b - t_a)
+    theta = t_b - tau
+    gain = yf / u_final
+    return {
+        "t_a": t_a, "t_b": t_b, "gain": gain, "tau": tau, "theta": theta,
+        "num": np.array([gain]), "den": np.array([tau, 1.0]), "delay": float(max(theta, 0.0)),
+    }
+
+
+def pade_delay(theta: float, order: int = 1) -> tuple[np.ndarray, np.ndarray]:
+    """Diagonal ``(n, n)`` Padé approximation of ``exp(-theta s)``.
+
+    ``exp(-theta s) ~ sum_k (-1)^k c_k (theta s)^k / sum_k c_k (theta s)^k``,
+    ``c_k = (2n - k)! n! / ((2n)! k! (n - k)!)``.
+
+    Parameters
+    ----------
+    theta : float
+        Dead time [s] (>= 0).
+    order : int, default 1
+
+    Returns
+    -------
+    num, den : np.ndarray, shape (order + 1,)
+        Descending powers of ``s``, ``den`` monic.
+    """
+    n = order
+    c = np.array([factorial(2 * n - k) * factorial(n) / (factorial(2 * n) * factorial(k) * factorial(n - k))
+                  for k in range(n + 1)])
+    powers = theta ** np.arange(n + 1)
+    den_asc = c * powers
+    num_asc = c * powers * (-1.0) ** np.arange(n + 1)
+    num, den = num_asc[::-1], den_asc[::-1]
+    return num / den[0], den / den[0]
+
+
+def step_fit_metrics(y: np.ndarray, y_hat: np.ndarray, dt: float) -> dict[str, float]:
+    """IAE, ISE, RMSE and normalized FIT % between two sampled responses.
+
+    Parameters
+    ----------
+    y, y_hat : np.ndarray, shape (N,)
+    dt : float
+        Uniform sampling step (rectangle rule).
+
+    Returns
+    -------
+    dict
+        ``iae``, ``ise``, ``rmse``, ``fit`` (``100 (1 - ||y - y_hat|| / ||y - mean(y)||)``).
+    """
+    e = np.asarray(y, dtype=float) - np.asarray(y_hat, dtype=float)
+    y = np.asarray(y, dtype=float)
+    return {
+        "iae": float(np.sum(np.abs(e)) * dt),
+        "ise": float(np.sum(e**2) * dt),
+        "rmse": float(np.sqrt(np.mean(e**2))),
+        "fit": float(100.0 * (1.0 - np.linalg.norm(e) / np.linalg.norm(y - y.mean()))),
+    }
