@@ -25,6 +25,16 @@ MISO ARX model with ``nu`` inputs::
 :func:`arx_regressor`, :func:`arx_least_squares`, :func:`ls_parameter_covariance`,
 :func:`arx_split_theta`, :func:`arx_predict`, :func:`fir_least_squares`,
 :func:`mimo_arx_least_squares`.
+
+2. Recursive least squares with exponential forgetting
+------------------------------------------------------
+Notebook ``recursive_least_squares.ipynb``; sources
+``identificação/minimos_quadrados_recursivo.m`` and ``MQR_ident.m``.
+Regressor (every input delayed by one sample, zeros for negative time)::
+
+    phi(k) = [-y(k-1), ..., -y(k-ny), u_1(k-1), ..., u_1(k-nu_1), ..., u_m(k-nu_m)]
+
+:func:`rls_update`, :func:`rls_forgetting`.
 """
 
 from __future__ import annotations
@@ -41,6 +51,8 @@ __all__ = [
     "arx_predict",
     "fir_least_squares",
     "mimo_arx_least_squares",
+    "rls_update",
+    "rls_forgetting",
 ]
 
 
@@ -333,3 +345,142 @@ def mimo_arx_least_squares(
         for j in range(n_inputs):
             b[i, j, : nb_l[j]] = b_i[j]
     return a, b
+
+
+# ---------------------------------------------------------------------------
+# 2. Recursive least squares with exponential forgetting
+# ---------------------------------------------------------------------------
+def rls_update(
+    theta: np.ndarray,
+    P: np.ndarray,
+    phi: np.ndarray,
+    y: float,
+    lam: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """One recursive-least-squares step with forgetting factor.
+
+    .. math::
+        \\varepsilon = y - \\varphi^\\top\\theta,\\quad
+        K = \\frac{P\\varphi}{\\lambda + \\varphi^\\top P \\varphi},\\quad
+        \\theta^+ = \\theta + K\\varepsilon,\\quad
+        P^+ = \\frac{1}{\\lambda}\\big(P - K (P\\varphi)^\\top\\big)
+
+    Parameters
+    ----------
+    theta : np.ndarray, shape (n,)
+        Current estimate :math:`\\hat\\theta(k-1)`.
+    P : np.ndarray, shape (n, n)
+        Current covariance-like matrix :math:`P(k-1)` (symmetric positive definite).
+    phi : np.ndarray, shape (n,)
+        Regressor :math:`\\varphi(k)`.
+    y : float
+        New measurement :math:`y(k)`.
+    lam : float, default 1.0
+        Forgetting factor, ``0 < lam <= 1``.
+
+    Returns
+    -------
+    theta_new : np.ndarray, shape (n,)
+    P_new : np.ndarray, shape (n, n)
+        Symmetrised updated matrix.
+    eps : float
+        A priori prediction error :math:`y(k) - \\varphi^\\top(k)\\hat\\theta(k-1)`.
+    """
+    if not 0.0 < lam <= 1.0:
+        raise ValueError("lam must satisfy 0 < lam <= 1.")
+    theta = np.asarray(theta, dtype=float)
+    P = np.asarray(P, dtype=float)
+    phi = np.asarray(phi, dtype=float)
+    eps = float(y) - float(phi @ theta)
+    P_phi = P @ phi
+    K = P_phi / (lam + phi @ P_phi)
+    theta_new = theta + K * eps
+    P_new = (P - np.outer(K, P_phi)) / lam
+    return theta_new, 0.5 * (P_new + P_new.T), eps
+
+
+def _rls_regressor(y: np.ndarray, u: np.ndarray, k: int, ny: int, nu: Sequence[int]) -> np.ndarray:
+    phi = np.zeros(ny + sum(nu))
+    for i in range(1, ny + 1):
+        if k - i >= 0:
+            phi[i - 1] = -y[k - i]
+    col = ny
+    for j, nuj in enumerate(nu):
+        for i in range(1, nuj + 1):
+            if k - i >= 0:
+                phi[col + i - 1] = u[k - i, j]
+        col += nuj
+    return phi
+
+
+def rls_forgetting(
+    y: np.ndarray,
+    u: np.ndarray,
+    ny: int,
+    nu: int | Sequence[int],
+    lam: float = 1.0,
+    p0: float | np.ndarray = 1000.0,
+    theta0: float | np.ndarray = 0.1,
+    k_start: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Recursive least-squares identification of a (MISO) ARX model.
+
+    Reproduces ``MQR_ident.m`` (defaults ``P0 = 1000 I``, ``theta0 = 0.1``) and,
+    with ``ny=2, nu=2, lam=0.9, theta0=0, k_start=2``, ``minimos_quadrados_recursivo.m``.
+    After ``m = t - k_start + 1`` updates the estimate equals the minimiser of
+    ``sum lam^(t-k) (y(k) - phi(k)^T theta)^2 + lam^m (theta - theta0)^T P0^-1 (theta - theta0)``.
+
+    Parameters
+    ----------
+    y : np.ndarray, shape (N,)
+        Output record.
+    u : np.ndarray, shape (N,) or (N, n_inputs)
+        Input record, one column per input.
+    ny : int
+        Number of output lags (``>= 0``).
+    nu : int or sequence of int
+        Number of lags of each input (scalar: same for all inputs).
+    lam : float, default 1.0
+        Forgetting factor, ``0 < lam <= 1`` (``MQR_ident.m`` asks for ``0.9 <= lam <= 1``).
+    p0 : float or np.ndarray, shape (n, n), default 1000.0
+        Initial covariance; a scalar means ``p0 * I``.
+    theta0 : float or np.ndarray, shape (n,), default 0.1
+        Initial estimate; a scalar is broadcast.
+    k_start : int, default 0
+        First sample at which an update is made (earlier rows of the trajectory
+        hold ``theta0``).
+
+    Returns
+    -------
+    theta : np.ndarray, shape (n,)
+        Final estimate, ``n = ny + sum(nu)``.
+    P : np.ndarray, shape (n, n)
+        Final covariance-like matrix.
+    theta_traj : np.ndarray, shape (N, n)
+        Estimate after each sample.
+    """
+    y = np.asarray(y, dtype=float).ravel()
+    u = np.asarray(u, dtype=float)
+    u = u.reshape(-1, 1) if u.ndim == 1 else u
+    if u.shape[0] != y.size:
+        raise ValueError("u and y must have the same number of samples.")
+    nu_list = [int(nu)] * u.shape[1] if np.isscalar(nu) else [int(v) for v in nu]  # type: ignore[union-attr]
+    if len(nu_list) != u.shape[1]:
+        raise ValueError("nu must have one entry per input column.")
+    if ny < 0 or min(nu_list, default=0) < 0:
+        raise ValueError("orders must be non-negative.")
+    if not 0.0 < lam <= 1.0:
+        raise ValueError("lam must satisfy 0 < lam <= 1.")
+    n = ny + sum(nu_list)
+    if n == 0:
+        raise ValueError("model has no parameters.")
+    P = p0 * np.eye(n) if np.isscalar(p0) else np.array(p0, dtype=float)
+    if P.shape != (n, n):
+        raise ValueError(f"p0 must be a scalar or an ({n}, {n}) matrix.")
+    theta = np.broadcast_to(np.asarray(theta0, dtype=float), (n,)).copy()
+    theta_traj = np.tile(theta, (y.size, 1))
+    for k in range(k_start, y.size):
+        phi = _rls_regressor(y, u, k, ny, nu_list)
+        theta, P, _ = rls_update(theta, P, phi, y[k], lam)
+        theta_traj[k] = theta
+    return theta, P, theta_traj
