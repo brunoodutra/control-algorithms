@@ -102,6 +102,15 @@ pairs with ``signal in {"y", "u"}`` and ``lag >= 1``; the constant term is
 :data:`NarxTerm`, :func:`narx_terms`, :func:`narx_term_label`,
 :func:`narx_regressor`, :func:`narx_least_squares`, :func:`narx_simulate`,
 :func:`forward_ols_err`.
+
+9. Discrete Laguerre orthonormal basis
+--------------------------------------
+Notebook ``laguerre_basis.ipynb``; sources ``identificação/laguerre/lagd.m``
+and ``lagdmodel.m`` (Wang, 2009).
+
+:func:`laguerre_network`, :func:`laguerre_functions`,
+:func:`laguerre_projection`, :func:`laguerre_regressor`,
+:func:`laguerre_least_squares`, :func:`laguerre_model_tf`.
 """
 
 from __future__ import annotations
@@ -163,6 +172,12 @@ __all__ = [
     "narx_least_squares",
     "narx_simulate",
     "forward_ols_err",
+    "laguerre_network",
+    "laguerre_functions",
+    "laguerre_projection",
+    "laguerre_regressor",
+    "laguerre_least_squares",
+    "laguerre_model_tf",
 ]
 
 
@@ -2191,3 +2206,190 @@ def forward_ols_err(
     s = len(selected)
     theta = np.linalg.solve(np.triu(A[:s, :s]), g[:s]) if s else np.zeros(0)
     return np.array(selected, dtype=int), np.array(err), theta
+
+
+# ---------------------------------------------------------------------------
+# 9. Discrete Laguerre orthonormal basis
+# ---------------------------------------------------------------------------
+def laguerre_network(a: float, n_terms: int) -> tuple[np.ndarray, np.ndarray]:
+    """Discrete Laguerre network matrices of ``lagd.m``.
+
+    The Laguerre functions satisfy ``L(k + 1) = A_l L(k)`` with
+    ``L(k) = [l_1(k), ..., l_N(k)]^T``.
+
+    Parameters
+    ----------
+    a : float
+        Laguerre pole (time scale), ``|a| < 1``.
+    n_terms : int
+        Number of Laguerre functions ``N >= 1``.
+
+    Returns
+    -------
+    A_l : np.ndarray, shape (N, N)
+        Lower-triangular Toeplitz matrix with first column
+        ``[a, beta, -a beta, ..., (-a)^(N-2) beta]``, ``beta = 1 - a^2``.
+    L0 : np.ndarray, shape (N,)
+        Initial vector ``sqrt(beta) [1, -a, a^2, ..., (-a)^(N-1)]``.
+    """
+    if not -1.0 < a < 1.0:
+        raise ValueError("The Laguerre pole must satisfy |a| < 1.")
+    if n_terms < 1:
+        raise ValueError("n_terms must be >= 1.")
+    beta = 1.0 - a * a
+    idx = np.arange(n_terms)
+    v = np.empty(n_terms)
+    v[0] = a
+    v[1:] = (-a) ** (idx[1:] - 1) * beta
+    L0 = np.sqrt(beta) * (-a) ** idx
+    A_l = np.zeros((n_terms, n_terms))
+    for i in range(n_terms):
+        A_l[i:, i] = v[: n_terms - i]
+    return A_l, L0
+
+
+def laguerre_functions(a: float, n_terms: int, n_samples: int) -> np.ndarray:
+    """Discrete Laguerre functions by the network recursion.
+
+    Parameters
+    ----------
+    a : float
+        Laguerre pole, ``|a| < 1``.
+    n_terms : int
+        Number of functions ``N``.
+    n_samples : int
+        Horizon ``K``.
+
+    Returns
+    -------
+    L : np.ndarray, shape (N, K)
+        Column ``k`` is ``L(k) = A_l^k L(0)``; row ``i`` is ``l_{i+1}(k)``.
+    """
+    A_l, L0 = laguerre_network(a, n_terms)
+    L = np.zeros((n_terms, n_samples))
+    if n_samples == 0:
+        return L
+    L[:, 0] = L0
+    for k in range(1, n_samples):
+        L[:, k] = A_l @ L[:, k - 1]
+    return L
+
+
+def laguerre_projection(h: np.ndarray, a: float, n_terms: int, exact: bool = True) -> np.ndarray:
+    """Laguerre coefficients of an impulse response, ``h(k) ~ c^T L(k)``.
+
+    Parameters
+    ----------
+    h : np.ndarray, shape (K,)
+        Impulse response samples ``h(0), ..., h(K-1)``.
+    a : float
+        Laguerre pole, ``|a| < 1``.
+    n_terms : int
+        Number of functions ``N``.
+    exact : bool, default True
+        ``True`` solves the finite-horizon normal equations
+        ``(sum_k L L^T) c = sum_k L h``; ``False`` uses the plain projection
+        ``c_i = sum_k l_i(k) h(k)`` of ``lagdmodel.m``.
+
+    Returns
+    -------
+    c : np.ndarray, shape (N,)
+    """
+    h = np.asarray(h, dtype=float).ravel()
+    L = laguerre_functions(a, n_terms, h.size)
+    rhs = L @ h
+    if not exact:
+        return rhs
+    return np.linalg.solve(L @ L.T, rhs)
+
+
+def laguerre_regressor(u: np.ndarray, a: float, n_terms: int) -> np.ndarray:
+    """Laguerre-filtered input regressor matrix.
+
+    Parameters
+    ----------
+    u : np.ndarray, shape (M,)
+        Input sequence (plant at rest before ``k = 0``).
+    a : float
+        Laguerre pole, ``|a| < 1``.
+    n_terms : int
+        Number of functions ``N``.
+
+    Returns
+    -------
+    Phi : np.ndarray, shape (M, N)
+        Row ``k`` is ``x(k)^T`` with ``x(k+1) = A_l x(k) + L(0) u(k)``, ``x(0) = 0``.
+    """
+    u = np.asarray(u, dtype=float).ravel()
+    A_l, L0 = laguerre_network(a, n_terms)
+    Phi = np.zeros((u.size, n_terms))
+    x = np.zeros(n_terms)
+    for k in range(u.size):
+        Phi[k] = x
+        x = A_l @ x + L0 * u[k]
+    return Phi
+
+
+def laguerre_least_squares(
+    u: np.ndarray, y: np.ndarray, a: float, n_terms: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Least-squares Laguerre model ``y(k) ~ c^T x(k)``, i.e. ``G(z) ~ z^-1 sum_i c_i Gamma_i(z)``.
+
+    Parameters
+    ----------
+    u : np.ndarray, shape (M,)
+        Input sequence.
+    y : np.ndarray, shape (M,)
+        Output sequence.
+    a : float
+        Laguerre pole, ``|a| < 1``.
+    n_terms : int
+        Number of functions ``N``.
+
+    Returns
+    -------
+    c : np.ndarray, shape (N,)
+        Laguerre coefficients.
+    y_hat : np.ndarray, shape (M,)
+        Model output (simultaneously one-step prediction and free-run simulation).
+    """
+    Phi = laguerre_regressor(u, a, n_terms)
+    Y = np.asarray(y, dtype=float).ravel()
+    if Y.size != Phi.shape[0]:
+        raise ValueError("u and y must have the same length.")
+    c, *_ = np.linalg.lstsq(Phi, Y, rcond=None)
+    return c, Phi @ c
+
+
+def laguerre_model_tf(c: np.ndarray, a: float) -> tuple[np.ndarray, np.ndarray]:
+    """Rational form of the Laguerre model, ``A_L(q^-1) y(k) = B_L(q^-1) u(k-1)``.
+
+    Parameters
+    ----------
+    c : np.ndarray, shape (N,)
+        Laguerre coefficients.
+    a : float
+        Laguerre pole, ``|a| < 1``.
+
+    Returns
+    -------
+    a_poly : np.ndarray, shape (N + 1,)
+        ``(1 - a q^-1)^N`` in ascending powers of ``q^-1``.
+    b_poly : np.ndarray, shape (N,)
+        ``sqrt(1-a^2) sum_i c_i (q^-1 - a)^(i-1) (1 - a q^-1)^(N-i)`` (ascending).
+    """
+    c = np.asarray(c, dtype=float).ravel()
+    n_terms = c.size
+
+    def power(p: np.ndarray, n: int) -> np.ndarray:
+        out = np.array([1.0])
+        for _ in range(n):
+            out = np.convolve(out, p)
+        return out
+
+    a_poly = power(np.array([1.0, -a]), n_terms)
+    b_poly = np.zeros(n_terms)
+    for i in range(1, n_terms + 1):
+        term = np.convolve(power(np.array([-a, 1.0]), i - 1), power(np.array([1.0, -a]), n_terms - i))
+        b_poly += np.sqrt(1.0 - a * a) * c[i - 1] * term
+    return a_poly, b_poly

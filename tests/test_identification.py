@@ -30,6 +30,7 @@ from control_algorithms.plants import (
     drone_altitude,
     electronic_board_mimo,
     fopdt_test_plant,
+    laguerre_demo_plant,
     servo_motor_raj,
     servo_motor_rajg,
     simulate_cstr,
@@ -1038,3 +1039,111 @@ def test_narx_simulate_flags_divergence() -> None:
 def test_narx_term_label() -> None:
     assert ident.narx_term_label(()) == "1"
     assert ident.narx_term_label((("y", 1), ("y", 1), ("u", 2))) == "y(k-1)^2 u(k-2)"
+
+
+# ===========================================================================
+# 9. Discrete Laguerre orthonormal basis  (replicates laguerre_basis.ipynb Section 6)
+# ===========================================================================
+LAG_TOL = 1e-10
+
+
+def _lag_power(p: np.ndarray, n: int) -> np.ndarray:
+    out = np.array([1.0])
+    for _ in range(n):
+        out = np.convolve(out, p)
+    return out
+
+
+def test_lag_network_matches_lagd_values() -> None:
+    A_l, L0 = ident.laguerre_network(0.87, 3)
+    beta = 1 - 0.87**2
+    expected_A = np.array([[0.87, 0, 0], [beta, 0.87, 0], [-0.87 * beta, beta, 0.87]])
+    np.testing.assert_allclose(A_l, expected_A, atol=1e-15)
+    np.testing.assert_allclose(L0, np.sqrt(beta) * np.array([1, -0.87, 0.87**2]), atol=1e-15)
+
+
+def test_lag_n_terms_one_and_validation() -> None:
+    A_l, L0 = ident.laguerre_network(0.5, 1)
+    assert A_l.shape == (1, 1) and L0.shape == (1,)
+    assert A_l[0, 0] == 0.5 and np.isclose(L0[0], np.sqrt(0.75))
+    with pytest.raises(ValueError):
+        ident.laguerre_network(1.0, 3)
+    with pytest.raises(ValueError):
+        ident.laguerre_network(0.5, 0)
+
+
+@pytest.mark.parametrize("a,n", [(-0.6, 5), (0.0, 4), (0.3, 6), (0.87, 3), (0.95, 8), (0.5, 1)])
+def test_lag_orthonormality(a: float, n: int) -> None:
+    A_l, L0 = ident.laguerre_network(a, n)
+    assert np.max(np.abs(A_l @ A_l.T + np.outer(L0, L0) - np.eye(n))) < LAG_TOL
+    L = ident.laguerre_functions(a, n, 4000)
+    assert L.shape == (n, 4000)
+    assert np.max(np.abs(L @ L.T - np.eye(n))) < LAG_TOL
+    A60 = np.linalg.matrix_power(A_l, 60)
+    assert np.max(np.abs(L[:, :60] @ L[:, :60].T - (np.eye(n) - A60 @ A60.T))) < LAG_TOL
+
+
+@pytest.mark.parametrize("a", [-0.7, 0.0, 0.3, 0.87, 0.95])
+def test_lag_functions_vs_dimpulse(a: float) -> None:
+    n = 4
+    L = ident.laguerre_functions(a, n, 120)
+    for i in range(1, n + 1):
+        num = np.sqrt(1 - a**2) * np.polymul([1.0, 0.0], _lag_power(np.array([-a, 1.0]), i - 1))
+        _, (ref,) = signal.dimpulse((num, np.poly(np.full(i, a)), 1.0), n=120)
+        assert np.max(np.abs(ref.ravel() - L[i - 1])) < LAG_TOL
+
+
+def test_lag_impulse_projection_exact_recovery() -> None:
+    a, n = 0.87, 5
+    c_true = np.random.default_rng(7).standard_normal(n)
+    h = np.zeros(2000)
+    for i in range(1, n + 1):  # independent reference: dimpulse of each Gamma_i
+        num = np.sqrt(1 - a**2) * np.polymul([1.0, 0.0], _lag_power(np.array([-a, 1.0]), i - 1))
+        _, (ref,) = signal.dimpulse((num, np.poly(np.full(i, a)), 1.0), n=2000)
+        h += c_true[i - 1] * ref.ravel()
+    assert np.max(np.abs(ident.laguerre_projection(h, a, n, exact=False) - c_true)) < LAG_TOL
+    assert np.max(np.abs(ident.laguerre_projection(h[:60], a, n, exact=True) - c_true)) < LAG_TOL
+
+
+def test_lag_least_squares_first_order_closed_form() -> None:
+    u = np.random.default_rng(11).standard_normal(3000)
+    p, b = 0.9, 0.5
+    y = signal.lfilter([0.0, b], [1.0, -p], u)
+    c, y_hat = ident.laguerre_least_squares(u, y, p, 4)
+    assert np.max(np.abs(c - np.array([b / np.sqrt(1 - p**2), 0, 0, 0]))) < LAG_TOL
+    assert np.max(np.abs(y_hat - y)) < 1e-9
+
+
+def test_lag_least_squares_multi_term_recovery_and_tf() -> None:
+    rng = np.random.default_rng(11)
+    u = rng.standard_normal(3000)
+    a, n = 0.9, 5
+    c_true = rng.standard_normal(n)
+    y = np.zeros_like(u)
+    for i in range(1, n + 1):
+        num = np.r_[0.0, np.sqrt(1 - a**2) * _lag_power(np.array([-a, 1.0]), i - 1)]
+        y += c_true[i - 1] * signal.lfilter(num, _lag_power(np.array([1.0, -a]), i), u)
+    c, y_hat = ident.laguerre_least_squares(u, y, a, n)
+    assert np.max(np.abs(c - c_true)) < LAG_TOL
+    a_poly, b_poly = ident.laguerre_model_tf(c_true, a)
+    y_tf = signal.lfilter(np.r_[0.0, b_poly], a_poly, u)
+    assert np.max(np.abs(y_tf - y)) < 1e-9
+
+
+def test_lag_regressor_matches_dlsim() -> None:
+    a, n = 0.95, 4
+    u = np.random.default_rng(3).standard_normal(500)
+    A_l, L0 = ident.laguerre_network(a, n)
+    _, _, x = signal.dlsim((A_l, L0[:, None], np.eye(n), np.zeros((n, 1)), 1.0), u)
+    assert np.max(np.abs(ident.laguerre_regressor(u, a, n) - x)) < LAG_TOL
+
+
+def test_lag_demo_plant_matches_lagdmodel() -> None:
+    plant = laguerre_demo_plant()
+    np.testing.assert_allclose(plant.a, [1.0, -1.7, 0.72], atol=1e-15)
+    pulse = np.zeros(60)
+    pulse[0] = 1.0
+    h = plant.simulate(pulse)
+    _, (ref,) = signal.dimpulse((plant.b, plant.a, plant.ts), n=60)
+    assert np.max(np.abs(h - ref.ravel())) < LAG_TOL
+    assert h[0] == 0.0 and h[1] == 1.0

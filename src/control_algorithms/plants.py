@@ -58,6 +58,7 @@ __all__ = [
     "simulate_cstr",
     "fopdt_test_plant",
     "armax_pulse_test_plant",
+    "laguerre_demo_plant",
 ]
 
 
@@ -805,5 +806,22 @@ def armax_pulse_test_plant() -> TransferFunctionPlant:
         nk=1,
         c=[1.0, -0.2497, 0.0151],
         name="armax_pulse_test_plant",
+    )
+
+
+def laguerre_demo_plant() -> TransferFunctionPlant:
+    """Second-order example plant of ``identificação/laguerre/lagdmodel.m``.
+
+    ``G(z) = (z - 0.1) / ((z - 0.8)(z - 0.9)) = (q^-1 - 0.1 q^-2) / (1 - 1.7 q^-1 + 0.72 q^-2)``
+    (``numd = [1 -0.1]``, ``dend = conv([1 -0.8], [1 -0.9])``). The script only
+    uses the impulse response ``dimpulse(numd, dend, k)`` and defines no sampling
+    period, so ``ts = 1`` (time in samples).
+    """
+    return TransferFunctionPlant(
+        a=np.convolve([1.0, -0.8], [1.0, -0.9]),
+        b=[1.0, -0.1],
+        ts=1.0,
+        nk=1,
+        name="laguerre_demo_plant",
     )
 
