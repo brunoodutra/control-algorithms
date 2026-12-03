@@ -867,6 +867,17 @@ def test_step_smith_exact_recovery(
     assert err < 1e-10
 
 
+@pytest.mark.parametrize("levels", [(0.353, 0.853), (0.283, 0.632), (0.1, 0.9)])
+def test_step_two_point_exact_at_any_levels(levels: tuple[float, float]) -> None:
+    num, den, delay, truth = [1.7], [3.0, 1.0], 1.234, np.array([1.7, 3.0, 1.234])
+    t = _step_grid(60.0)
+    y = step_response_continuous(num, den, t, delay)
+    step, _ = ident.continuous_step_evaluators(num, den, delay)
+    fit = ident.fit_fopdt_smith(t, y, y_final=truth[0], response=step, levels=levels)
+    err = np.max(np.abs(np.array([fit["gain"], fit["tau"], fit["theta"]]) - truth))
+    assert err < 1e-10
+
+
 def test_step_mollenkamp_reproduces_script_on_default_plant() -> None:
     p = fopdt_test_plant("default")
     t = _step_grid(30.0)

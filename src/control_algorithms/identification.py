@@ -1892,11 +1892,16 @@ def fit_fopdt_smith(
     y_final: float | None = None,
     response: Scalar | None = None,
 ) -> dict[str, object]:
-    """Smith two-point FOPDT fit ``K e^{-theta s}/(tau s + 1)``.
+    """Two-point FOPDT fit ``K e^{-theta s}/(tau s + 1)`` (Smith by default).
 
-    ``t_a`` and ``t_b`` are the times at ``1 - e^{-1/3}`` (28.3 %) and
-    ``1 - e^{-1}`` (63.2 %) of the final value; ``tau = 1.5 (t_b - t_a)``,
-    ``theta = t_b - tau``. Exact for an FOPDT response.
+    ``t_a`` and ``t_b`` are the times at which the response reaches the
+    fractions ``p_a``, ``p_b`` of its final value. Inverting
+    ``t_p = theta - tau ln(1 - p)`` at both points gives
+    ``tau = (t_b - t_a) / (ln(1 - p_a) - ln(1 - p_b))`` and
+    ``theta = t_b + tau ln(1 - p_b)``, exact for an FOPDT response at any pair
+    of levels. Smith's levels ``1 - e^{-1/3}`` (28.3 %) and ``1 - e^{-1}``
+    (63.2 %) reduce this to ``tau = 1.5 (t_b - t_a)``, ``theta = t_b - tau``;
+    ``levels=(0.353, 0.853)`` gives Sundaresan & Krishnaswamy's method.
 
     Parameters
     ----------
@@ -1918,8 +1923,9 @@ def fit_fopdt_smith(
     yf = float(np.asarray(y, dtype=float)[-1] if y_final is None else y_final)
     t_a = crossing_time(t, y, levels[0] * yf, crossing, response)
     t_b = crossing_time(t, y, levels[1] * yf, crossing, response)
-    tau = 1.5 * (t_b - t_a)
-    theta = t_b - tau
+    log_a, log_b = np.log1p(-levels[0]), np.log1p(-levels[1])
+    tau = float((t_b - t_a) / (log_a - log_b))
+    theta = float(t_b + tau * log_b)
     gain = yf / u_final
     return {
         "t_a": t_a, "t_b": t_b, "gain": gain, "tau": tau, "theta": theta,

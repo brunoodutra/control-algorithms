@@ -461,3 +461,21 @@ def test_plotting_functions_return_figures() -> None:
         plt.close(fig)
     r = plotting.autocorrelation(rng.standard_normal(100), 10)
     assert r.shape == (11,) and r[0] == pytest.approx(1.0)
+
+
+def test_diagram_primitives_anchor_geometry() -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from control_algorithms.utils.diagrams import connect, new_canvas, node
+
+    fig, ax = new_canvas(6.0, 3.0)
+    a = node(ax, (1.5, 1.5), "A", w=2.0, h=1.0)
+    b = node(ax, (4.5, 1.5), "B", kind="decision", w=2.0, h=1.0)
+    connect(ax, a, b, label="x", via=[(3.0, 1.5)])
+    assert a.anchor("right") == (2.5, 1.5)
+    assert b.anchor("top") == (4.5, 2.0)
+    assert len(ax.patches) == 3          # two shapes + one arrow head
+    plt.close(fig)
