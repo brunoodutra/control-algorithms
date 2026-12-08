@@ -15,15 +15,25 @@ Original coursework scripts live outside this repository (read-only reference):
 
 Do **not** copy `.m` files into this repository. Everything committed here is Python (`.ipynb`, `.py`, `pyproject.toml`, Markdown). Read the `.m` scripts from the source folder above only to inspect the original formulation, plant parameters, tuning rules, and simulation scenarios.
 
+The source is private working material, **never cited** in committed content: no `.m` file names, source folder names, script variable names, "the script/original" wording, MATLAB parity tables or coursework-origin notes in notebooks, docstrings, comments, tests, examples or docs. Present every method on its own terms, citing textbooks and papers. When the source deviates from the literature (non-standard constants, sample-picking shortcuts, bugs), implement the textbook version as the default; a deviation may survive only as an option justified on technical grounds.
+
 ## What a notebook is for
 
 The notebook is where the algorithm is derived and made visible:
 
 - Write all equations in Markdown cells using LaTeX (`$...$` inline, `$$...$$` display blocks) with explicit matrix dimensions and variable definitions.
-- Include a navigable **Table of Contents (`## Contents`)** right after the one-sentence summary, linking to every macro-section (`## 1.` through `## 7.` and `## References`) and its key subsections (`### 2.x`, `### 4.x`, `### 5.x`, `### 6.x`). Pair each numbered step in Sections 2, 4, 5, and 6 with its own explicit `###` Markdown heading cell.
+- Include a navigable **Table of Contents (`## Contents`)** right after the one-sentence summary, linking to every macro-section (`## 1.` through `## 7.` and `## References`) and every `###` subsection. Every `###` heading is its own Markdown cell.
 - Implement each step of the algorithm in NumPy so the reader sees the regressor matrix, Riccati recursion, prediction matrices, gain computation, and control update directly.
 - Do **not** hide the core technique behind high-level black-box calls (`python-control` design routines, MPC toolboxes, System Identification packages, or `cvxpy` wrappers) inside Section 4. `scipy.linalg` (`solve`, `lstsq`, `eig`, `expm`, `cholesky`) is fine as low-level linear algebra when appropriate.
 - **Section 6 (Verification)** is the only place where external reference implementations (`scipy.signal`, `control`, analytical closed-form solutions, or known parameter recovery on synthetic data) may be called to cross-check the from-scratch implementation.
+- **Didactic first, exhaustive second.** The reader should grasp the idea before the algebra:
+  - Section 1 opens with `### 1.1` (the experiment or control loop and the key idea in a few sentences) and contains at least one **block diagram** and one **flowchart** of the method (decision flow or algorithm loop). Use plain descriptive headings, no jargon such as "The Big Picture".
+  - Draw diagrams with `control_algorithms.utils.diagrams` (`new_canvas`, `node`, `connect`) or Matplotlib, as code cells whose saved outputs render on GitHub. Mark those cells with metadata `{"jupyter": {"source_hidden": true}, "tags": ["didactic-figure"]}`. Do not commit image files, Mermaid, or figures copied from books.
+  - Prefer annotated "anatomy" plots (characteristic points, partitions of a matrix, signal flow) over plain result plots wherever a picture explains a formula.
+  - Aim for about 15–20 `###` headings in total. Group closely related steps under one heading instead of one heading per small step.
+  - Put long derivations, proofs and implementation details in collapsible blocks: `<details>`, `<summary><b>…</b></summary>`, a **blank line**, the Markdown/LaTeX, a **blank line**, `</details>`.
+  - End Sections 2 and 5 with a `> **Key takeaways**` blockquote (3–4 bullets). After each important result, add a short **Reading the result.** paragraph whose numbers match the printed output.
+  - Open Section 6 with a table listing each check, its reference and its tolerance.
 - **Execution gate before commit**: Every notebook **must** be executed top-to-bottom in a fresh kernel with zero errors before it is committed. All code cells must have sequential execution counts (`1..N`), saved outputs/figures rendered inline (for GitHub viewing), and no `"output_type": "error"` tracebacks. When authoring or editing via CLI/automation, run `jupyter nbconvert --to notebook --execute --inplace <path.ipynb>` (or verify with `pytest --nbmake <path.ipynb>`) prior to staging.
 
 ## Layout
@@ -56,6 +66,7 @@ src/control_algorithms/
     signals.py
     simulate.py
     plotting.py
+    diagrams.py           # block-diagram / flowchart primitives for didactic figures
   identification.py       # created only after the corresponding notebook passes verification
 examples/
   identification_arx.py   # short scripts calling the graduated library functions
@@ -101,7 +112,6 @@ Follow this exact section structure in every notebook:
 |---|---|
 | **Technique** | Batch Ordinary Least Squares (OLS) for discrete-time ARX models |
 | **Application** | Second-order discrete plant identification |
-| **Source inspiration** | `identificação/minimos_quadrados.m` |
 | **Status** | `notebook` (move to `library` once Section 6 passes) |
 
 One-sentence summary: Estimate the parameter vector $\theta = [a_1, a_2, b_0, b_1]^\top$ of a discrete-time ARX model from input-output sequences $\{u(k), y(k)\}$.
@@ -109,6 +119,8 @@ One-sentence summary: Estimate the parameter vector $\theta = [a_1, a_2, b_0, b_
 ## Contents
 
 - [1. Problem Statement](#1-problem-statement)
+  - [1.1 The Experiment and the Key Idea](#11-the-experiment-and-the-key-idea)
+  - [1.2 Algorithm Flowchart](#12-algorithm-flowchart)
 - [2. Mathematical Formulation](#2-mathematical-formulation)
   - [2.1 Discrete-Time ARX Difference Equation](#21-discrete-time-arx-difference-equation)
   - [2.2 Linear Regression Form](#22-linear-regression-form)
@@ -129,7 +141,15 @@ One-sentence summary: Estimate the parameter vector $\theta = [a_1, a_2, b_0, b_
 
 ## 1. Problem Statement
 
-Describe what is known (sampled input $u(k)$, noisy output $y(k)$, orders $n_a, n_b$, delay $n_k$) and what must be estimated or controlled.
+Motivate the problem in a few sentences, then describe what is known (sampled input $u(k)$, noisy output $y(k)$, orders $n_a, n_b$, delay $n_k$), what must be estimated or controlled, and the assumptions (a compact table works well).
+
+### 1.1 The Experiment and the Key Idea
+
+Block diagram of the experiment or control loop (didactic-figure cell) and the key idea in plain words, ideally with one annotated "anatomy" plot.
+
+### 1.2 Algorithm Flowchart
+
+Flowchart of the algorithm or of the choice between variants; it doubles as a road map of Sections 2–5.
 
 ## 2. Mathematical Formulation
 
@@ -153,7 +173,7 @@ $$
 
 ## 4. Step-by-Step Algorithm (From Scratch)
 
-Number the steps. Keep one clear NumPy code cell per step matching the equations above:
+Number the steps (typically 3–5, each a `###` heading with one or two NumPy code cells) matching the equations above; small related operations share a step:
 
 1. Experiment & model parameters (`na`, `nb`, `nk`, `Ts`).
 2. Build the regression matrix $\Phi \in \mathbb{R}^{(N-n) \times (n_a + n_b)}$ and target vector $Y$.
@@ -180,7 +200,7 @@ def arx_least_squares(y: np.ndarray, u: np.ndarray, na: int, nb: int, nk: int = 
 
 ## References
 
-Academic papers and textbooks first, followed by notes on the coursework origin:
+Academic papers and textbooks only (verified bibliographic data; no notes on the private source):
 
 1. Ljung, L. (1999). *System Identification: Theory for the User* (2nd ed.). Prentice Hall.
 2. Åström, K. J., & Wittenmark, B. (2011). *Computer-Controlled Systems: Theory and Design* (3rd ed.). Dover.
@@ -201,6 +221,7 @@ Install the package in editable mode (`pip install -e ".[dev]"`) so notebooks, e
 - `signals.py` — PRBS, step sequences, white/colored noise using `np.random.Generator`.
 - `simulate.py` — discrete-time difference-equation (`A(q^{-1})y = B(q^{-1})u`) and state-space simulation loops, ZOH discretization helpers when needed for plant setup.
 - `plotting.py` — consistent Matplotlib styling for output/reference tracking, control effort, poles/zeros, and residuals.
+- `diagrams.py` — `new_canvas`, `node` (block, process, decision, terminal, io shapes) and `connect` (arrows with corner points and labels) for block diagrams and flowcharts.
 
 Workflow per technique:
 1. Build and verify the notebook in `notebooks/<family>/`.
