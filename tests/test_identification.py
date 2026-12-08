@@ -59,12 +59,14 @@ LS_TOL = 1e-10
 def test_ls_regressor_structure() -> None:
     y = 10.0 * np.arange(1, 7)
     u = np.arange(1.0, 7.0)
-    Phi, Y = ident.arx_regressor(y, u, 2, 2, 1)
+    Phi, Y = ident.arx_regressor(y, u, 2, 2, 1, zero_initial=True)
     assert Phi.shape == (6, 4)
     np.testing.assert_array_equal(Phi[2], [-20.0, -10.0, 2.0, 1.0])
     np.testing.assert_array_equal(Y, y)
-    Phi_t, Y_t = ident.arx_regressor(y, u, 2, 2, 1, zero_initial=False)
+    # default: only rows whose regressors lie inside the record (N - n rows)
+    Phi_t, Y_t = ident.arx_regressor(y, u, 2, 2, 1)
     assert Phi_t.shape == (4, 4)
+    np.testing.assert_array_equal(Phi_t, Phi[2:])
     np.testing.assert_array_equal(Y_t, y[2:])
 
 
@@ -126,9 +128,13 @@ def test_ls_fir_closed_form_worked_example() -> None:
 def test_ls_fir_exact_recovery() -> None:
     u = prbs(400, np.random.default_rng(123), n_bits=9, hold=2)
     b_true = np.array([0.5, 0.3, -0.2, 0.1])
-    Phi, _ = ident.arx_regressor(np.zeros(400), u, 0, 4, 0)
-    b = ident.fir_least_squares(Phi @ b_true, u, nb=4)
+    Phi, _ = ident.arx_regressor(np.zeros(400), u, 0, 4, 0, zero_initial=True)
+    b = ident.fir_least_squares(Phi @ b_true, u, nb=4, nk=0)
     assert np.max(np.abs(b - b_true)) < LS_TOL
+    # default delay nk = 1: y(k) = sum b_i u(k - 1 - i)
+    Phi1, _ = ident.arx_regressor(np.zeros(400), u, 0, 4, 1, zero_initial=True)
+    b1 = ident.fir_least_squares(Phi1 @ b_true, u, nb=4)
+    assert np.max(np.abs(b1 - b_true)) < LS_TOL
 
 
 def test_ls_predict_against_scipy() -> None:
@@ -144,10 +150,10 @@ def test_ls_predict_against_scipy() -> None:
     y_ref = sig.lfilter(np.r_[0.0, b], a, u)
     assert np.max(np.abs(y_free - y_ref)) < 1e-9
     y_one = ident.arx_predict(theta, y, u, 2, 2, 1, mode="one_step")
-    Phi, _ = ident.arx_regressor(y, u, 2, 2, 1)
+    Phi, _ = ident.arx_regressor(y, u, 2, 2, 1, zero_initial=True)
     np.testing.assert_allclose(y_one, Phi @ theta, atol=1e-14)
-    # residuals orthogonal to regressors
-    assert np.max(np.abs(Phi.T @ (y - y_one))) < 1e-8
+    # residuals orthogonal to the regressors of the fitted rows (k >= 2)
+    assert np.max(np.abs(Phi[2:].T @ (y[2:] - y_one[2:]))) < 1e-8
 
 
 def test_ls_covariance_and_d2c_round_trip() -> None:
@@ -468,7 +474,7 @@ def test_ssls_recursive_equals_regularized_ls(ssls_servo_data: tuple[np.ndarray,
         w_reg = np.zeros((len(y), 0))
     Phi = np.hstack([res.X[k0 - 1 : -1], u[k0 - 1 : -1, None], w_reg[k0 - 1 : -1]])
     n_phi = Phi.shape[1]
-    theta0 = 0.1 * np.ones((n_phi, res.X.shape[1]))
+    theta0 = np.zeros((n_phi, res.X.shape[1]))  # default theta0 = 0
     ref = np.linalg.solve(np.eye(n_phi) / p0 + Phi.T @ Phi, theta0 / p0 + Phi.T @ res.X[k0:])
     assert np.max(np.abs(res.theta - ref)) / np.max(np.abs(ref)) < 1e-10
     if residual is not None:
@@ -988,10 +994,11 @@ def test_narx_exact_recovery_true_and_full_dictionary(narx_synthetic: tuple[np.n
     terms = list(NARX_TRUE_MODEL)
     theta_true = np.array(list(NARX_TRUE_MODEL.values()))
     phi, _ = ident.narx_regressor(y, u, terms=terms)
-    assert np.max(np.abs(ident.narx_least_squares(phi, y) - theta_true)) < 1e-10
+    assert phi.shape[0] == y.size - 2  # rows k >= max_lag only
+    assert np.max(np.abs(ident.narx_least_squares(phi, y[2:]) - theta_true)) < 1e-10
     phi_f, terms_f = ident.narx_regressor(y, u, 2, 2, 2)
     expected = np.array([NARX_TRUE_MODEL.get(t, 0.0) for t in terms_f])
-    assert np.max(np.abs(ident.narx_least_squares(phi_f, y) - expected)) < 1e-10
+    assert np.max(np.abs(ident.narx_least_squares(phi_f, y[2:]) - expected)) < 1e-10
     y_sim = ident.narx_simulate(theta_true, terms, u, y_init=y[:2], n_init=2)
     assert np.max(np.abs(y_sim - y)) < 1e-10
 
@@ -999,6 +1006,7 @@ def test_narx_exact_recovery_true_and_full_dictionary(narx_synthetic: tuple[np.n
 def test_narx_forward_ols_err_recovers_structure(narx_synthetic: tuple[np.ndarray, np.ndarray]) -> None:
     y, u = narx_synthetic
     phi, terms = ident.narx_regressor(y, u, 2, 2, 3)
+    y = y[2:]
     sel, err, theta = ident.forward_ols_err(phi, y, rho=1e-10)
     sel_terms = [terms[i] for i in sel]
     assert set(NARX_TRUE_MODEL) <= set(sel_terms)
@@ -1014,13 +1022,15 @@ def test_narx_cstr_regressor_and_free_run_match_explicit_loops() -> None:
     u = cstr_narx_input(1200)
     y, _ = simulate_cstr(u)
     n = y.size
-    phi, _ = ident.narx_regressor(y, u, terms=NARX_M_TERMS)
+    phi_zero, _ = ident.narx_regressor(y, u, terms=NARX_M_TERMS, zero_initial=True)
     rows = [np.zeros(8), np.array([y[0], 0, u[0], y[0] ** 2, 0, 0, y[0] * u[0], 0])]
     for i in range(2, n):
         rows.append(np.array([y[i - 1], y[i - 2], u[i - 1], y[i - 1] ** 2, y[i - 1] * y[i - 2],
                               y[i - 2] ** 2, y[i - 1] * u[i - 1], y[i - 2] * u[i - 1]]))
-    assert np.array_equal(np.vstack(rows), phi)
-    theta = ident.narx_least_squares(phi, y)
+    assert np.array_equal(np.vstack(rows), phi_zero)
+    phi, _ = ident.narx_regressor(y, u, terms=NARX_M_TERMS)
+    assert np.array_equal(phi, phi_zero[2:])
+    theta = ident.narx_least_squares(phi, y[2:])
     ynl = np.zeros(n)
     for k in range(3, n):
         p = np.array([ynl[k - 1], ynl[k - 2], u[k - 1], ynl[k - 1] ** 2, ynl[k - 1] * ynl[k - 2],
@@ -1035,7 +1045,7 @@ def test_narx_linear_special_case_matches_lfilter() -> None:
     u = rng.standard_normal(400)
     y = lfilter(b_true, a_true, u)
     phi, _ = ident.narx_regressor(y, u, terms=NARX_ARX_TERMS)
-    theta = ident.narx_least_squares(phi, y)
+    theta = ident.narx_least_squares(phi, y[y.size - phi.shape[0]:])
     assert np.max(np.abs(theta - np.array([1.5, -0.7, 1.0, 0.5]))) < 1e-10
     y_sim = ident.narx_simulate(theta, NARX_ARX_TERMS, u, n_init=0)
     assert np.max(np.abs(y_sim - y)) < 1e-10
@@ -1158,3 +1168,20 @@ def test_lag_demo_plant_matches_lagdmodel() -> None:
     _, (ref,) = signal.dimpulse((plant.b, plant.a, plant.ts), n=60)
     assert np.max(np.abs(h - ref.ravel())) < LAG_TOL
     assert h[0] == 0.0 and h[1] == 1.0
+
+
+def test_textbook_defaults() -> None:
+    import inspect
+
+    def default(func: object, name: str) -> object:
+        return inspect.signature(func).parameters[name].default
+
+    assert default(ident.arx_regressor, "zero_initial") is False
+    assert default(ident.arx_least_squares, "zero_initial") is False
+    assert default(ident.fir_least_squares, "nk") == 1
+    assert default(ident.rls_forgetting, "theta0") == 0.0
+    assert default(ident.state_space_least_squares, "theta0") == 0.0
+    assert default(ident.state_space_least_squares, "p0") == 1000.0
+    assert default(ident.po_moesp, "weighting") == "r32"
+    assert default(ident.narx_regressor, "zero_initial") is False
+    assert default(ident.laguerre_projection, "exact") is True

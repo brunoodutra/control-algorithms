@@ -143,8 +143,13 @@ def test_inverted_pendulum_upright_linearization() -> None:
     np.testing.assert_allclose(disc.A, ad, atol=1e-12)
     np.testing.assert_allclose(disc.B, bd, atol=1e-12)
     c2, _ = P.inverted_pendulum_cart_friction()
-    assert c2.A[3, 2] == pytest.approx(-9.8 * 0.6 / (0.7 * 0.5))
-    assert c2.B[3, 0] == pytest.approx(1 / (0.7 * 0.5))
+    assert c2.A[3, 2] == pytest.approx(9.8 * 0.6 / (0.7 * 0.5))
+    assert c2.B[3, 0] == pytest.approx(-1 / (0.7 * 0.5))
+    assert c2.A[3, 1] == pytest.approx(1.0 / (0.7 * 0.5))
+    assert np.max(np.linalg.eigvals(c2.A).real) > 0  # upright equilibrium is unstable
+    c0, _ = P.inverted_pendulum_cart_friction(d=0.0)
+    np.testing.assert_allclose(c0.A, cont.A, atol=1e-12)
+    np.testing.assert_allclose(c0.B, cont.B, atol=1e-12)
 
 
 def test_cstr_simulation_matches_euler_loop() -> None:

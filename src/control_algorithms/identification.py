@@ -204,7 +204,7 @@ def arx_regressor(
     na: int,
     nb: int | Sequence[int],
     nk: int | Sequence[int] = 1,
-    zero_initial: bool = True,
+    zero_initial: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build the ARX regression matrix ``Phi`` and target vector ``Y``.
 
@@ -222,11 +222,11 @@ def arx_regressor(
         Number of numerator coefficients per input.
     nk : int or sequence of int, length nu, default 1
         Input delay(s) in samples (``nk >= 0``).
-    zero_initial : bool, default True
-        If True, every sample ``k = 0..N-1`` is a row and signals are taken as
-        zero for negative time (exact
-        when the experiment starts at rest). If False, only rows with all
-        regressors inside the record are kept (``k >= n_max``).
+    zero_initial : bool, default False
+        If False (default), only rows whose regressors lie inside the record are
+        kept (``k >= n_max``, Ljung, 1999). If True, every sample ``k = 0..N-1``
+        is a row and signals are taken as zero for negative time (exact only
+        when the experiment starts at rest).
 
     Returns
     -------
@@ -258,7 +258,7 @@ def arx_least_squares(
     na: int,
     nb: int | Sequence[int],
     nk: int | Sequence[int] = 1,
-    zero_initial: bool = True,
+    zero_initial: bool = False,
 ) -> np.ndarray:
     """Batch least-squares ARX estimate ``theta = argmin ||Y - Phi theta||^2``.
 
@@ -395,7 +395,7 @@ def arx_predict(
 
 
 def fir_least_squares(
-    y: np.ndarray, u: np.ndarray, nb: int, nk: int = 0, zero_initial: bool = True
+    y: np.ndarray, u: np.ndarray, nb: int, nk: int = 1, zero_initial: bool = False
 ) -> np.ndarray:
     """Least-squares FIR model ``y(k) = sum_{i=0}^{nb-1} b_i u(k - nk - i) + e(k)``.
 
@@ -405,9 +405,10 @@ def fir_least_squares(
     u : np.ndarray, shape (N,)
     nb : int
         Number of impulse-response coefficients.
-    nk : int, default 0
+    nk : int, default 1
         Input delay in samples (``nk = 0`` lets ``u(k)`` act on ``y(k)``).
-    zero_initial : bool, default True
+    zero_initial : bool, default False
+        See :func:`arx_regressor`.
 
     Returns
     -------
@@ -422,7 +423,7 @@ def mimo_arx_least_squares(
     na: int,
     nb: int | Sequence[int],
     nk: int | Sequence[int] = 1,
-    zero_initial: bool = True,
+    zero_initial: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """MIMO ARX as ``ny`` independent MISO least-squares problems.
 
@@ -437,7 +438,8 @@ def mimo_arx_least_squares(
     nb : int or sequence of int (equal lengths required here)
         Number of numerator coefficients per input.
     nk : int or sequence of int, default 1
-    zero_initial : bool, default True
+    zero_initial : bool, default False
+        See :func:`arx_regressor`.
 
     Returns
     -------
@@ -534,12 +536,13 @@ def rls_forgetting(
     nu: int | Sequence[int],
     lam: float = 1.0,
     p0: float | np.ndarray = 1000.0,
-    theta0: float | np.ndarray = 0.1,
+    theta0: float | np.ndarray = 0.0,
     k_start: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Recursive least-squares identification of a (MISO) ARX model.
 
-    Defaults ``P0 = 1000 I`` and ``theta0 = 0.1``; ``k_start`` skips the first
+    Defaults ``P0 = 1000 I`` and ``theta0 = 0`` (a large initial covariance and
+    no prior knowledge; Ljung, 1999); ``k_start`` skips the first
     updates while the regressor still contains zero-padded samples.
     After ``m = t - k_start + 1`` updates the estimate equals the minimiser of
     ``sum lam^(t-k) (y(k) - phi(k)^T theta)^2 + lam^m (theta - theta0)^T P0^-1 (theta - theta0)``.
@@ -558,7 +561,7 @@ def rls_forgetting(
         Forgetting factor, ``0 < lam <= 1`` (``0.9 <= lam <= 1`` in practice).
     p0 : float or np.ndarray, shape (n, n), default 1000.0
         Initial covariance; a scalar means ``p0 * I``.
-    theta0 : float or np.ndarray, shape (n,), default 0.1
+    theta0 : float or np.ndarray, shape (n,), default 0
         Initial estimate; a scalar is broadcast.
     k_start : int, default 0
         First sample at which an update is made (earlier rows of the trajectory
@@ -882,8 +885,8 @@ def state_space_least_squares(
     ts: float,
     method: str = "batch",
     residual: str | None = "state",
-    p0: float = 1.0,
-    theta0: float = 0.1,
+    p0: float = 1000.0,
+    theta0: float = 0.0,
     lam: float = 1.0,
     start: int | None = None,
 ) -> SSLSResult:
@@ -907,9 +910,9 @@ def state_space_least_squares(
     residual : {"state", "output", None}
         Recursive method only: residual fed back in the regressor, the full state
         residual, its output projection ``C w`` or none.
-    p0 : float
-        Initial covariance ``P(0) = p0 I`` (recursive).
-    theta0 : float
+    p0 : float, default 1000
+        Initial covariance ``P(0) = p0 I`` (recursive; large means no prior).
+    theta0 : float, default 0
         Initial value of every parameter (recursive).
     lam : float
         Forgetting factor (recursive).
@@ -1392,7 +1395,7 @@ def po_moesp(
     n: int,
     markov_rows: int = 3,
     markov_cols: int = 2,
-    weighting: str = "xi",
+    weighting: str = "r32",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """PO-MOESP with the oblique-projection coefficient.
 
@@ -1417,8 +1420,8 @@ def po_moesp(
         ``markov_rows + markov_cols <= k``.
     weighting : {"xi", "r32"}
         Matrix whose SVD gives the extended observability matrix:
-        ``"xi"`` = ``R32 R22^+`` (default) or ``"r32"`` =
-        ``R32`` (Verhaegen's PO-MOESP; same column space, lower variance).
+        ``"r32"`` = ``R32`` (default, Verhaegen's PO-MOESP) or ``"xi"`` =
+        ``R32 R22^+`` (same column space, higher variance with noise).
 
     Returns
     -------
@@ -2027,12 +2030,14 @@ def narx_regressor(
     degree: int = 2,
     terms: list[NarxTerm] | None = None,
     include_constant: bool = True,
+    zero_initial: bool = False,
 ) -> tuple[np.ndarray, list[NarxTerm]]:
     """Polynomial NARX regressor matrix (monomial dictionary evaluated on data).
 
-    Past samples before ``k = 0`` are taken as zero, exactly like the
-    zero-padded first rows; drop the first
-    ``max_lag`` rows if that transient is unwanted.
+    By default only rows whose lagged samples lie inside the record are kept
+    (``k >= max_lag``, Billings, 2013), so ``Phi`` pairs with
+    ``y[max_lag:]``. With ``zero_initial=True`` every sample is a row and
+    signals are taken as zero for negative time.
 
     Parameters
     ----------
@@ -2044,10 +2049,12 @@ def narx_regressor(
         Explicit term list (e.g. a fixed set of terms).
     include_constant : bool
         Used only when ``terms`` is None.
+    zero_initial : bool, default False
+        Keep the first ``max_lag`` rows, built from zero-padded samples.
 
     Returns
     -------
-    Phi : np.ndarray, shape (N, M)
+    Phi : np.ndarray, shape (N - max_lag, M), or (N, M) if ``zero_initial``
         ``Phi[k, m] = prod_{(s, l) in terms[m]} s(k - l)``.
     terms : list of NarxTerm, length M
     """
@@ -2062,6 +2069,8 @@ def narx_regressor(
     for m, term in enumerate(terms):
         for sig, lag in term:
             Phi[:, m] *= pad[sig][lag_max - lag : lag_max - lag + n]
+    if not zero_initial:
+        Phi = Phi[lag_max:]
     return Phi, list(terms)
 
 
