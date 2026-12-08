@@ -21,6 +21,7 @@ __all__ = [
     "plot_parameter_trajectories",
     "plot_singular_values",
     "plot_pole_zero",
+    "plot_tracking",
 ]
 
 _STYLE: dict[str, object] = {
@@ -328,5 +329,59 @@ def plot_pole_zero(
     ax.set_ylabel("Imaginary")
     ax.set_title(title)
     ax.legend(loc="best", fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
+def plot_tracking(
+    reference: np.ndarray,
+    outputs: dict[str, np.ndarray],
+    controls: dict[str, np.ndarray],
+    ts: float | None = None,
+    disturbance: np.ndarray | None = None,
+    title: str = "Reference tracking and control effort",
+) -> Figure:
+    """Closed-loop output against the reference (top) and control effort (bottom).
+
+    Parameters
+    ----------
+    reference : np.ndarray, shape (N,)
+        Reference trajectory ``r(k)`` (dashed black).
+    outputs : dict of str to np.ndarray, shape (N,)
+        Output ``y(k)`` of each controller/scenario, keyed by legend label.
+    controls : dict of str to np.ndarray, shape (N,)
+        Control signal ``u(k)`` of each controller/scenario (staircase).
+    ts : float, optional
+        Sampling period (time axis in seconds when given).
+    disturbance : np.ndarray, shape (N,), optional
+        Load disturbance, drawn dotted in the control panel.
+    title : str
+
+    Returns
+    -------
+    Figure
+    """
+    apply_style()
+    r = np.asarray(reference, dtype=float).ravel()
+    t, xlabel = _time_axis(r.size, ts)
+    fig, (ax_y, ax_u) = plt.subplots(2, 1, sharex=True, figsize=(9.0, 5.2),
+                                     gridspec_kw={"height_ratios": [3, 2]})
+    ax_y.step(t, r, where="post", color="k", ls="--", lw=1.0, label="reference r")
+    for i, (label, y) in enumerate(outputs.items()):
+        y = np.asarray(y, dtype=float).ravel()
+        ax_y.plot(t[: y.size], y, color=f"C{i}", label=label)
+    ax_y.set_ylabel("y")
+    ax_y.set_title(title)
+    ax_y.legend(loc="best", fontsize=9)
+    for i, (label, u) in enumerate(controls.items()):
+        u = np.asarray(u, dtype=float).ravel()
+        ax_u.step(t[: u.size], u, where="post", color=f"C{i}", label=label)
+    if disturbance is not None:
+        ax_u.step(t, np.asarray(disturbance, dtype=float).ravel(), where="post", color="gray",
+                  ls=":", label="load disturbance d")
+    ax_u.set_ylabel("u")
+    ax_u.set_xlabel(xlabel)
+    if len(controls) > 1 or disturbance is not None:
+        ax_u.legend(loc="best", fontsize=9)
     fig.tight_layout()
     return fig

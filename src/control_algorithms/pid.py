@@ -1,0 +1,224 @@
+"""Digital PID controllers in incremental (velocity) form.
+
+Notebook ``pid/pole_cancellation_pid.ipynb``: PID whose numerator cancels the
+poles of a discrete model ``A(q^-1) y(k) = B(q^-1) u(k-1)`` and imposes a
+closed-loop time constant (Dahlin's controller with ``B`` replaced by ``B(1)``).
+
+Conventions: polynomials are coefficient arrays in powers of ``q^-1``
+(``a = [1, a_1, ..., a_na]``, ``b = [b_0, ..., b_nb]`` acting on ``u(k-1)``), and
+the controller is ``C(z) = S(z^-1) / (1 - z^-1)`` with
+``Delta u(k) = s_0 e(k) + s_1 e(k-1) + s_2 e(k-2)``.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+__all__ = [
+    "pole_cancellation_pid",
+    "velocity_to_parallel",
+    "parallel_to_velocity",
+    "closed_loop_polynomial",
+    "loop_frequency_response",
+    "sensitivity_peaks",
+    "stability_margins",
+    "simulate_velocity_pid",
+]
+
+
+def pole_cancellation_pid(a: np.ndarray, b: np.ndarray, ts: float, tau_cl: float) -> np.ndarray:
+    """Velocity-form PID numerator ``S = s0 A`` with ``s0 = (1 - z_d) / B(1)``.
+
+    Parameters
+    ----------
+    a : np.ndarray, shape (na + 1,)
+        Monic plant denominator ``[1, a_1, ..., a_na]`` (``na = 2`` gives a PID).
+    b : np.ndarray, shape (nb + 1,)
+        Plant numerator acting on ``u(k-1)``; ``B(1) = sum(b)`` must be nonzero.
+    ts : float
+        Sampling period.
+    tau_cl : float
+        Desired closed-loop time constant (same unit as ``ts``); ``z_d = exp(-ts / tau_cl)``.
+
+    Returns
+    -------
+    s : np.ndarray, shape (na + 1,)
+        Controller numerator ``[s_0, s_1, ..., s_na]``.
+    """
+    b_sum = float(np.sum(b))
+    if b_sum == 0.0:
+        raise ValueError("B(1) = 0: the plant numerator has no static gain.")
+    if tau_cl <= 0.0:
+        raise ValueError("tau_cl must be positive.")
+    z_d = np.exp(-ts / tau_cl)
+    return (1.0 - z_d) / b_sum * np.asarray(a, dtype=float)
+
+
+def velocity_to_parallel(s: np.ndarray, ts: float) -> tuple[float, float, float]:
+    """Parallel gains of a backward-difference PID from ``[s_0, s_1, s_2]``.
+
+    ``K_d = s_2 T_s``, ``K_p = -s_1 - 2 s_2``, ``K_i = (s_0 + s_1 + s_2) / T_s``.
+
+    Returns
+    -------
+    kp, ki, kd : float
+    """
+    s0, s1, s2 = (float(v) for v in s)
+    return -s1 - 2.0 * s2, (s0 + s1 + s2) / ts, s2 * ts
+
+
+def parallel_to_velocity(kp: float, ki: float, kd: float, ts: float) -> np.ndarray:
+    """Velocity-form coefficients ``[s_0, s_1, s_2]`` of a backward-difference PID.
+
+    Returns
+    -------
+    s : np.ndarray, shape (3,)
+    """
+    return np.array([kp + ki * ts + kd / ts, -kp - 2.0 * kd / ts, kd / ts])
+
+
+def closed_loop_polynomial(a: np.ndarray, b: np.ndarray, s: np.ndarray) -> np.ndarray:
+    """Characteristic polynomial ``A (1 - q^-1) + q^-1 B S`` (no cancellation).
+
+    Returns
+    -------
+    p : np.ndarray, shape (max(na + 2, nb + ns + 2),)
+        Coefficients in powers of ``q^-1``.
+    """
+    left = np.convolve(np.asarray(a, dtype=float), [1.0, -1.0])
+    right = np.convolve(np.r_[0.0, np.asarray(b, dtype=float)], np.asarray(s, dtype=float))
+    n = max(left.size, right.size)
+    return np.pad(left, (0, n - left.size)) + np.pad(right, (0, n - right.size))
+
+
+def loop_frequency_response(a: np.ndarray, b: np.ndarray, s: np.ndarray, ts: float, w: np.ndarray) -> np.ndarray:
+    """Loop gain ``L = z^-1 B S / (A (1 - z^-1))`` at ``z = exp(j w ts)``.
+
+    Parameters
+    ----------
+    w : np.ndarray, shape (M,)
+        Angular frequencies in rad per time unit, ``0 < w <= pi / ts``.
+
+    Returns
+    -------
+    L : np.ndarray, shape (M,), complex
+    """
+    zi = np.exp(-1j * np.asarray(w, dtype=float) * ts)
+
+    def poly(c: np.ndarray) -> np.ndarray:
+        return np.polyval(np.asarray(c, dtype=float)[::-1], zi)
+
+    return zi * poly(b) * poly(s) / (poly(a) * (1.0 - zi))
+
+
+def sensitivity_peaks(a: np.ndarray, b: np.ndarray, s: np.ndarray, ts: float, n_grid: int = 20000) -> tuple[float, float]:
+    """Peaks ``M_s = max |1 / (1 + L)|`` and ``M_t = max |L / (1 + L)|`` on a frequency grid.
+
+    Returns
+    -------
+    ms, mt : float
+    """
+    w = np.linspace(1e-6, np.pi / ts, n_grid)
+    L = loop_frequency_response(a, b, s, ts, w)
+    return float(np.max(np.abs(1.0 / (1.0 + L)))), float(np.max(np.abs(L / (1.0 + L))))
+
+
+def _bisect_sign_change(f, lo: float, hi: float, n_iter: int = 80) -> float:
+    f_lo = np.sign(f(lo))
+    for _ in range(n_iter):
+        mid = 0.5 * (lo + hi)
+        if np.sign(f(mid)) == f_lo:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def stability_margins(a: np.ndarray, b: np.ndarray, s: np.ndarray, ts: float, n_grid: int = 20000) -> tuple[float, float]:
+    """Gain margin and phase margin [deg] of the loop ``L``.
+
+    Phase crossovers (``Im L = 0`` with ``Re L < 0``, including the Nyquist
+    frequency where ``L`` is real) and gain crossovers (``|L| = 1``) are
+    bracketed on a grid and refined by bisection; the smallest margins are returned.
+
+    Returns
+    -------
+    gm : float
+        ``np.inf`` if the phase never reaches -180 deg.
+    pm : float
+        Degrees; ``np.inf`` if ``|L|`` never crosses 1.
+    """
+    def L_at(x: float) -> complex:
+        return complex(loop_frequency_response(a, b, s, ts, np.array([x]))[0])
+
+    w = np.linspace(1e-6, np.pi / ts, n_grid)
+    L = loop_frequency_response(a, b, s, ts, w)
+    gms = [1.0 / abs(L[-1])] if L[-1].real < 0 else []
+    for i in np.nonzero(np.diff(np.sign(L.imag[:-1])) != 0)[0]:
+        wp = _bisect_sign_change(lambda x: L_at(x).imag, w[i], w[i + 1])
+        if L_at(wp).real < 0:
+            gms.append(1.0 / abs(L_at(wp)))
+    pms = []
+    for i in np.nonzero(np.diff(np.sign(np.abs(L) - 1.0)) != 0)[0]:
+        wc = _bisect_sign_change(lambda x: abs(L_at(x)) - 1.0, w[i], w[i + 1])
+        pms.append(180.0 + np.degrees(np.angle(L_at(wc))))
+    return (min(gms) if gms else np.inf), (min(pms) if pms else np.inf)
+
+
+def simulate_velocity_pid(
+    a: np.ndarray,
+    b: np.ndarray,
+    s: np.ndarray,
+    r: np.ndarray,
+    d: np.ndarray | None = None,
+    c: np.ndarray | None = None,
+    e: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closed loop of ``A y(k) = B [u(k-1) + d(k-1)] + C e(k)`` with the velocity-form PID.
+
+    ``u(k) = u(k-1) + sum_i s_i e_r(k-i)`` with ``e_r(k) = r(k) - y(k)``; all
+    signals are zero for negative time.
+
+    Parameters
+    ----------
+    a, b, s : np.ndarray
+        Plant denominator, plant numerator (delay one sample) and controller numerator.
+    r : np.ndarray, shape (N,)
+        Reference.
+    d : np.ndarray, shape (N,), optional
+        Load disturbance at the plant input.
+    c : np.ndarray, shape (nc + 1,), optional
+        Noise polynomial (default ``[1]``).
+    e : np.ndarray, shape (N,), optional
+        Noise sequence (default zeros).
+
+    Returns
+    -------
+    y : np.ndarray, shape (N,)
+    u : np.ndarray, shape (N,)
+    """
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    s = np.asarray(s, dtype=float)
+    r = np.asarray(r, dtype=float)
+    n = r.size
+    d = np.zeros(n) if d is None else np.asarray(d, dtype=float)
+    c = np.array([1.0]) if c is None else np.asarray(c, dtype=float)
+    e = np.zeros(n) if e is None else np.asarray(e, dtype=float)
+    y, u, err = np.zeros(n), np.zeros(n), np.zeros(n)
+    for k in range(n):
+        acc = 0.0
+        for i in range(1, a.size):
+            if k - i >= 0:
+                acc -= a[i] * y[k - i]
+        for i in range(b.size):
+            if k - 1 - i >= 0:
+                acc += b[i] * (u[k - 1 - i] + d[k - 1 - i])
+        for i in range(c.size):
+            if k - i >= 0:
+                acc += c[i] * e[k - i]
+        y[k] = acc
+        err[k] = r[k] - y[k]
+        du = sum(s[i] * err[k - i] for i in range(s.size) if k - i >= 0)
+        u[k] = (u[k - 1] if k > 0 else 0.0) + du
+    return y, u

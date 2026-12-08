@@ -57,6 +57,7 @@ __all__ = [
     "fopdt_test_plant",
     "armax_pulse_test_plant",
     "laguerre_demo_plant",
+    "integrating_servo_plant",
 ]
 
 
@@ -807,3 +808,19 @@ def laguerre_demo_plant() -> TransferFunctionPlant:
         name="laguerre_demo_plant",
     )
 
+
+def integrating_servo_plant() -> TransferFunctionPlant:
+    """Identified servo position model with an integrator, ``Ts = 0.02`` s.
+
+    ``A(q^-1) = (1 - q^-1)(1 - 0.4662 q^-1) = 1 - 1.4662 q^-1 + 0.4662 q^-2``,
+    ``B(q^-1) = 0.006341 + 0.01433 q^-1`` (``nk = 1``, zero at ``z = -2.26``),
+    noise polynomial ``C(q^-1) = 1 - 0.2497 q^-1 + 0.0151 q^-2``.
+    """
+    return TransferFunctionPlant(
+        a=[1.0, -1.4662, 0.4662],
+        b=[0.006341, 0.01433],
+        ts=0.02,
+        nk=1,
+        c=[1.0, -0.2497, 0.0151],
+        name="integrating_servo_plant",
+    )
