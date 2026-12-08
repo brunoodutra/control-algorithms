@@ -116,7 +116,7 @@ def test_ls_mimo_matches_joint_problem() -> None:
         np.testing.assert_allclose(np.r_[a[i, 1:], b[i].ravel()], theta_i, atol=1e-12)
 
 
-def test_ls_fir_closed_form_teste_fir() -> None:
+def test_ls_fir_closed_form_worked_example() -> None:
     u = np.array([0, 1, -1, 1, 1, 1, -1, -1, 0, 0, 0], dtype=float)
     y = np.array([0, 1.1, -0.2, 0.1, 0.9, 1, 0.1, -1.1, -0.8, -0.1, 0])
     b = ident.fir_least_squares(y, u, nb=2, nk=0)
@@ -225,7 +225,7 @@ def test_rls_equals_regularised_weighted_batch_ls(lam: float) -> None:
     assert np.allclose(theta_rls, traj[-1])
 
 
-def test_rls_siso_script_configuration_with_k_start() -> None:
+def test_rls_siso_configuration_with_k_start() -> None:
     plant = servo_motor_raj()
     rng = np.random.default_rng(3)
     u = prbs(800, rng, hold=5)
@@ -498,7 +498,7 @@ def test_ssls_kalman_gain_vs_dare(with_cross: bool) -> None:
     assert np.max(np.abs(L - L_ref)) < 1e-10
     assert np.max(np.abs(P - P_ref)) / np.max(np.abs(P_ref)) < 1e-10
     if not with_cross:
-        L_s, _, _ = ident.stochastic_kalman_gain(A, C, Q, R, None, script_recursion=True)
+        L_s, _, _ = ident.stochastic_kalman_gain(A, C, Q, R, None, one_sided_cross_term=True)
         assert np.max(np.abs(L_s - L)) < 1e-10
 
 
@@ -510,8 +510,8 @@ def test_ssls_kalman_gain_innovation_closed_form() -> None:
     L, P, _ = ident.stochastic_kalman_gain(A, C, K @ K.T, 1.0, K)
     assert np.max(np.abs(L - K)) < 1e-10
     assert np.max(np.abs(P)) < 1e-10
-    L_script, _, _ = ident.stochastic_kalman_gain(A, C, K @ K.T, 1.0, K, script_recursion=True)
-    assert np.max(np.abs(L_script - K)) > 1e-2  # documented deviation of the literal script
+    L_one_sided, _, _ = ident.stochastic_kalman_gain(A, C, K @ K.T, 1.0, K, one_sided_cross_term=True)
+    assert np.max(np.abs(L_one_sided - K)) > 1e-2  # the simplified recursion is wrong for S != 0
 
 
 def test_ssls_simulation_and_predictor_vs_dlsim(ssls_servo_data: tuple[np.ndarray, np.ndarray, float]) -> None:
@@ -552,7 +552,7 @@ def test_ssls_order_selection_aic(ssls_servo_data: tuple[np.ndarray, np.ndarray,
     y_full = simulate_difference_equation(plant.a, plant.b, u_full, plant.nk, servo_motor_rajg().c, e)
     sel = ident.order_selection_aic(y_full[:1000], u_full[:1000], y_full[1000:], u_full[1000:], ts)
     assert sel["aic"].shape == (4,) and sel["r2"].shape == (4, 1)
-    assert int(sel["best_aic"]) > 1 and int(sel["best_aic_script"]) > 1
+    assert int(sel["best_aic"]) > 1 and int(sel["best_mse_penalized"]) > 1
     assert sel["fit"][0, 0] < sel["fit"][1, 0]  # n = 1 (no derivative) is insufficient
 
 
@@ -1010,7 +1010,7 @@ def test_narx_forward_ols_err_recovers_structure(narx_synthetic: tuple[np.ndarra
     assert pruned == set(NARX_TRUE_MODEL)
 
 
-def test_narx_cstr_regressor_and_free_run_match_matlab_loops() -> None:
+def test_narx_cstr_regressor_and_free_run_match_explicit_loops() -> None:
     u = cstr_narx_input(1200)
     y, _ = simulate_cstr(u)
     n = y.size

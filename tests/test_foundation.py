@@ -83,7 +83,7 @@ def test_armax_pulse_plant() -> None:
     u = signals.step_sequence(60, [(20, 5.0), (30, 0.0)])
     assert u[19] == 0 and u[20] == 5 and u[29] == 5 and u[30] == 0
     y = p.simulate(u)
-    # MATLAB loop: ys(k) = -a1 ys(k-1) - a2 ys(k-2) + b0 u(k-1) + b1 u(k-2)
+    # explicit loop: ys(k) = -a1 ys(k-1) - a2 ys(k-2) + b0 u(k-1) + b1 u(k-2)
     ys = np.zeros(60)
     for k in range(2, 60):
         ys[k] = -p.a[1] * ys[k - 1] - p.a[2] * ys[k - 2] + p.b[0] * u[k - 1] + p.b[1] * u[k - 2]
@@ -134,10 +134,10 @@ def test_ball_and_beam() -> None:
     np.testing.assert_allclose(disc.B, sysd.B, atol=1e-12)
 
 
-def test_inverted_pendulum_literal_precedence() -> None:
+def test_inverted_pendulum_upright_linearization() -> None:
     cont, disc = P.inverted_pendulum_cart()
-    assert cont.A[3, 2] == pytest.approx(8.232, abs=1e-12)
-    assert cont.B[3, 0] == pytest.approx(-1.4, abs=1e-12)
+    assert cont.A[3, 2] == pytest.approx(0.6 * 9.8 / (0.5 * 0.7), abs=1e-12)
+    assert cont.B[3, 0] == pytest.approx(-1.0 / (0.5 * 0.7), abs=1e-12)
     assert cont.A[1, 2] == pytest.approx(-0.1 * 9.8 / 0.5)
     ad, bd, *_ = signal.cont2discrete((cont.A, cont.B, cont.C, cont.D), 0.05, method="zoh")
     np.testing.assert_allclose(disc.A, ad, atol=1e-12)
@@ -244,7 +244,7 @@ def test_delayed_matrix_state_space_impulse(
         np.testing.assert_allclose(y[:, i], y_ref, atol=1e-9)
 
 
-def test_shell_documents_source_typo() -> None:
+def test_shell_g23_element() -> None:
     sh = P.shell_heavy_oil_fractionator()
     assert sh.shape == (2, 3)
     g23 = sh.elements[1][2]
@@ -424,7 +424,7 @@ def test_random_binary_matches_rule() -> None:
     assert set(np.unique(u)) == {0.5, 2.0}
 
 
-def test_square_wave_matches_matlab_counter() -> None:
+def test_square_wave_counter_convention() -> None:
     u = signals.square_wave(1000)
     assert np.all(u[:50] == 0)
     assert np.all(u[50:110] == 2.5) and u[110] == -2.5

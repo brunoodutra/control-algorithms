@@ -1,9 +1,7 @@
 """Benchmark plants used across the notebooks.
 
-Each plant is consolidated once here from the read-only MATLAB coursework
-(``alogirtimos_BRUNO``); the docstring of every constructor names its source
-file. Coefficients are copied verbatim, including known quirks of the
-originals, which are documented rather than silently fixed.
+Each benchmark plant is defined once here; the docstring of every
+constructor states its model, parameters and sampling period.
 
 Data containers
 ---------------
@@ -84,8 +82,8 @@ class TransferFunctionPlant:
     ts : float
         Sampling period [s].
     nk : int
-        Input delay in samples. MATLAB ``tf(Bz, Az, Ts)`` with
-        ``len(Bz) = len(Az) - 1`` corresponds to ``nk = 1``.
+        Input delay in samples (``nk = 1`` for a strictly proper ``B(z)/A(z)``
+        with ``deg B = deg A - 1``).
     c : np.ndarray, shape (nc + 1,)
         Monic noise polynomial (``[1]`` if none).
     name : str
@@ -124,10 +122,10 @@ class TransferFunctionPlant:
         return simulate_difference_equation(self.a, self.b, u, self.nk, self.c, e)
 
     def to_state_space(self, minimal: bool = True) -> StateSpacePlant:
-        """Controllable canonical realization (``ss(Gz, 'min')`` analogue).
+        """Controllable canonical (minimal) realization.
 
-        The state basis differs from MATLAB's; poles, Markov parameters and
-        the transfer function are identical.
+        Any other minimal realization differs by a state transformation; poles,
+        Markov parameters and the transfer function are identical.
         """
         b_full = self.b_full
         length = max(len(b_full), len(self.a))
@@ -216,7 +214,7 @@ class ContinuousStateSpace:
             object.__setattr__(self, key, val)
 
     def discretize(self, ts: float) -> StateSpacePlant:
-        """ZOH discretization (MATLAB ``c2d(sys, Ts, 'zoh')``)."""
+        """Zero-order-hold discretization."""
         Ad, Bd = c2d_zoh(self.A, self.B, ts)
         return StateSpacePlant(Ad, Bd, self.C, self.D, ts, name=self.name)
 
@@ -300,7 +298,7 @@ class DelayedTransferMatrix:
         return np.array([[g.dc_gain for g in row] for row in self.elements])
 
     def discretize(self, ts: float) -> list[list[TransferFunctionPlant]]:
-        """ZOH-discretize every element (MATLAB ``c2d(Gs_ij, Ts, 'zoh')``).
+        """ZOH-discretize every element.
 
         Returns
         -------
@@ -315,12 +313,12 @@ class DelayedTransferMatrix:
         return [[g.discretize(ts) for g in row] for row in self.disturbance]
 
     def to_state_space(self, ts: float, minimal: bool = True) -> StateSpacePlant:
-        """Discrete MIMO state space (MATLAB ``ss(Gz, 'min')`` analogue).
+        """Discrete MIMO state space (minimal realization).
 
         Each discretized element is realized in controllable canonical form
         with its integer delay absorbed as poles at ``z = 0``; the stacked
         realization is then reduced with :func:`minimal_realization` when
-        ``minimal`` is true. The basis differs from MATLAB's ``ssdata``.
+        ``minimal`` is true.
         """
         disc = self.discretize(ts)
         elems = [[(p.b_full, p.a) for p in row] for row in disc]
@@ -332,14 +330,14 @@ class DelayedTransferMatrix:
 
 @dataclass(frozen=True, eq=False)
 class CstrParameters:
-    """Dimensionless exothermic CSTR (``identificação/narx/narx.m``).
+    """Dimensionless exothermic CSTR.
 
     Attributes
     ----------
     damkohler : float
         Damkohler number ``Da``.
     gamma : float
-        Activation energy ``Gamma`` (as written in the source).
+        Dimensionless activation energy ``Gamma``.
     heat_of_reaction : float
         Dimensionless heat of reaction ``B``.
     heat_transfer : float
@@ -359,10 +357,10 @@ class CstrParameters:
 # Plant constructors
 # ---------------------------------------------------------------------------
 def servo_motor_raj() -> TransferFunctionPlant:
-    """Acrylic level rig "RAJ v2" identified model (``plantas_processos/RAJ.m``).
+    """Identified second-order laboratory rig model ("RAJ v2").
 
-    ``G(z) = (b0 z + b1) / (z^2 + a1 z + a2)``, ``Ts = 0.05`` s. The source
-    returns ``ssdata(ss(Gz, 'min'))``; use :meth:`TransferFunctionPlant.to_state_space`.
+    ``G(z) = (b0 z + b1) / (z^2 + a1 z + a2)``, ``Ts = 0.05`` s; use
+    :meth:`TransferFunctionPlant.to_state_space` for a state-space realization.
     """
     return TransferFunctionPlant(
         a=[1.000000000000000, -1.707860804688576, 0.708454867576883],
@@ -374,10 +372,9 @@ def servo_motor_raj() -> TransferFunctionPlant:
 
 
 def servo_motor_rajg() -> TransferFunctionPlant:
-    """Acrylic level rig "RAJG" identified ARMAX model (``plantas_processos/RAJG.m``).
+    """Identified laboratory rig ARMAX model ("RAJG", integrating-like pole near 1).
 
-    ``Ts = 0.05`` s; noise polynomial ``C(q^-1) = 1 - 0.7344 q^-1 + 0.3763 q^-2``
-    (commented ``Cz`` line of the source).
+    ``Ts = 0.05`` s; noise polynomial ``C(q^-1) = 1 - 0.7344 q^-1 + 0.3763 q^-2``.
     """
     return TransferFunctionPlant(
         a=[1.000000000000000, -1.393514393830904, 0.393514393830905],
@@ -390,7 +387,7 @@ def servo_motor_rajg() -> TransferFunctionPlant:
 
 
 def drone_altitude() -> StateSpacePlant:
-    """Drone altitude discrete model (``plantas_processos/altitude_drone.m``), ``Ts = 0.04`` s."""
+    """Drone altitude discrete model, ``Ts = 0.04`` s."""
     return StateSpacePlant(
         A=[[0.9634, 0.0332], [-0.9142, 0.8306]],
         B=[[0.0347], [0.8680]],
@@ -404,8 +401,7 @@ def drone_altitude() -> StateSpacePlant:
 def electronic_board_mimo(variant: int = 1) -> StateSpacePlant:
     """2x2 electronic board ("plaquinha") identified models, ``Ts = 0.3`` s.
 
-    Source: ``plantas_processos/plaquinha_mimo.m`` (``x = 1, 2, 3``);
-    ``plantas_processos/plaquinha_minmo.m`` is identical to variant 1.
+    Three identified variants of the same board.
 
     Parameters
     ----------
@@ -473,7 +469,7 @@ def _fopdt(gain: float, tau: float, delay: float, name: str = "") -> ContinuousT
 
 
 def wood_berry_column() -> DelayedTransferMatrix:
-    """Wood--Berry binary distillation column (``plantas_processos/planta_WB.m``).
+    """Wood--Berry binary distillation column (Wood & Berry, 1973).
 
     .. math::
         G(s) = \\begin{bmatrix}
@@ -484,8 +480,7 @@ def wood_berry_column() -> DelayedTransferMatrix:
         \\frac{-3.8 e^{-8s}}{14.9 s + 1} \\\\ \\frac{4.9 e^{-3s}}{13.2 s + 1}
         \\end{bmatrix}
 
-    The source scripts use ``Ts = 1`` s (``planta_WB(1)``, ``MQR_SS_WB.m``);
-    discretize with :meth:`DelayedTransferMatrix.discretize` or
+    ``Ts = 1`` s is a typical sampling period; discretize with :meth:`DelayedTransferMatrix.discretize` or
     :meth:`DelayedTransferMatrix.to_state_space`.
     """
     return DelayedTransferMatrix(
@@ -499,17 +494,14 @@ def wood_berry_column() -> DelayedTransferMatrix:
 
 
 def shell_heavy_oil_fractionator() -> DelayedTransferMatrix:
-    """Shell heavy-oil fractionator, 2x3 subset (``plantas_processos/planta_shell.m``).
+    """Shell heavy-oil fractionator, 2x3 subset (Prett & Morari, 1987).
 
     Elements (gain, time constant, delay):
     ``G11 = 4.05 e^{-81s}/(50s+1)``, ``G12 = 1.77 e^{-84s}/(60s+1)``,
     ``G13 = 5.88 e^{-81s}/(50s+1)``, ``G21 = 5.39 e^{-54s}/(50s+1)``,
     ``G22 = 5.72 e^{-42s}/(60s+1)``, ``G23 = 6.90 e^{-45s}/(40s+1)``.
 
-    Source quirk: the MATLAB script computes ``Gz23 = c2d(Gs22, Ts, 'zoh')``
-    (copy-paste typo), so its discrete ``G23`` equals ``G22``. Here the
-    declared ``Gs23`` is stored; reproduce the original behavior, if needed,
-    by using element ``[1][1]`` in place of ``[1][2]``.
+
     """
     return DelayedTransferMatrix(
         elements=(
@@ -521,7 +513,7 @@ def shell_heavy_oil_fractionator() -> DelayedTransferMatrix:
 
 
 def coupled_loops_2dof() -> StateSpacePlant:
-    """Two coupled loops (2x2) identified model (``plantas_processos/lacos_2dof.m``), ``Ts = 0.05`` s."""
+    """Two coupled loops (2x2) identified model, ``Ts = 0.05`` s."""
     return StateSpacePlant(
         A=[
             [1.6281, -1.6334, 0.4433, 0.2155],
@@ -538,13 +530,11 @@ def coupled_loops_2dof() -> StateSpacePlant:
 
 
 def quanser_2dof_continuous() -> ContinuousStateSpace:
-    """Quanser 2-DOF helicopter "normal" model (``plantas_processos/quanser_2dof.m``).
+    """Quanser 2-DOF helicopter "normal" model (continuous time).
 
     These matrices are *continuous-time* (two integrators, poles at 0, 0,
-    -9.2751, -3.4955). Source quirk: ``quanser_2dof.m`` returns them together
-    with ``Ts = 0.05`` and ``MPC_SS/MCP_kalmam_mino.m`` wraps them directly as
-    ``ss(A, B, C, D, Ts)``, i.e. as an (unstable) discrete model. Use
-    :func:`quanser_2dof` for the ZOH-discretized version.
+    -9.2751, -3.4955); they must be discretized before use in a discrete
+    design. Use :func:`quanser_2dof` for the ZOH-discretized version.
     """
     return ContinuousStateSpace(
         A=[[0, 0, 1, 0], [0, 0, 0, 1], [0, 0, -9.2751, 0], [0, 0, 0, -3.4955]],
@@ -556,14 +546,14 @@ def quanser_2dof_continuous() -> ContinuousStateSpace:
 
 
 def quanser_2dof(ts: float = 0.05) -> StateSpacePlant:
-    """ZOH discretization of :func:`quanser_2dof_continuous` (``quanser_2dof.m``), default ``Ts = 0.05`` s."""
+    """ZOH discretization of :func:`quanser_2dof_continuous`, default ``Ts = 0.05`` s."""
     return quanser_2dof_continuous().discretize(ts)
 
 
 def quanser_2dof_discrete_alternative() -> StateSpacePlant:
-    """Commented alternative discrete Quanser model in ``plantas_processos/quanser_2dof.m``.
+    """Alternative identified discrete Quanser 2-DOF model.
 
-    ``C`` is the commented ``Cp``; ``D`` is zero (not given in the comment).
+    ``D`` is zero.
     ``Ts = 0.05`` s.
     """
     return StateSpacePlant(
@@ -582,17 +572,16 @@ def quanser_2dof_discrete_alternative() -> StateSpacePlant:
 
 
 def ball_and_beam(ts: float = 0.05) -> tuple[ContinuousStateSpace, StateSpacePlant]:
-    """Ball and beam, motor at the beam end (``plantas_processos/ball_and_bean_model.m``).
+    """Ball and beam, motor at the beam end.
 
-    Parameters ``m = 0.005``, ``R = 0.8``, ``g = -9.8`` (sign kept from the
-    source), ``L = 3``, ``d = 0.12``, ``J = 9.99e-6``;
+    Parameters ``m = 0.005``, ``R = 0.8``, ``g = -9.8`` (sign convention of the
+    beam angle), ``L = 3``, ``d = 0.12``, ``J = 9.99e-6``;
     ``H = -m g / (J/R^2 + m)`` and
 
     ``A = [[0,1,0,0],[0,0,H,0],[0,0,0,1],[0,0,0,0]]``, ``B = [0,0,0,1]^T``,
     ``C = [1,0,0,0]``, ``D = 0``.
 
-    The source requires ``Ts`` as argument and no script calls it; 0.05 s is
-    used as default for consistency with the other rigs.
+    ``Ts = 0.05`` s by default, as for the other rigs.
 
     Returns
     -------
@@ -615,32 +604,27 @@ def ball_and_beam(ts: float = 0.05) -> tuple[ContinuousStateSpace, StateSpacePla
 def inverted_pendulum_cart(
     M: float = 0.5, m: float = 0.1, l: float = 0.7, g: float = 9.8, ts: float = 0.05
 ) -> tuple[ContinuousStateSpace, StateSpacePlant]:
-    """Linearized inverted pendulum on a cart (``plantas_processos/pendulo_invertido.m``).
+    """Linearized inverted pendulum on a cart (frictionless).
 
     State ``[p, dp/dt, theta, dtheta/dt]``, input force, outputs ``p, theta``.
-    Default parameters are those in the source comments.
-
-    Source quirk (reproduced literally): MATLAB evaluates
-    ``(m+M)*g/M*l`` as ``((m+M) g / M) * l`` and ``-1/M*l`` as ``-l / M``,
-    i.e. the pendulum length multiplies instead of dividing ``M l``. With the
-    defaults ``A[3, 2] = 8.232`` and ``B[3] = -1.4``. See
-    :func:`inverted_pendulum_cart_friction` for the dimensionally consistent
-    model of ``pendulo_invertido2.m``.
+    Upright linearization: ``A[3, 2] = (m + M) g / (M l)`` and
+    ``B[3] = -1 / (M l)`` (Ogata, 2010). With the defaults ``A[3, 2] = 16.8``
+    and ``B[3] = -2.857``.
 
     Returns
     -------
     continuous : ContinuousStateSpace
     discrete : StateSpacePlant
-        ZOH discretization (``Ts = 0.05`` s in the source).
+        ZOH discretization (default ``Ts = 0.05`` s).
     """
     cont = ContinuousStateSpace(
         A=[
             [0, 1, 0, 0],
             [0, 0, -(m * g) / M, 0],
             [0, 0, 0, 1],
-            [0, 0, (m + M) * g / M * l, 0],
+            [0, 0, (m + M) * g / (M * l), 0],
         ],
-        B=[[0], [1 / M], [0], [-1 / M * l]],
+        B=[[0], [1 / M], [0], [-1 / (M * l)]],
         C=[[1, 0, 0, 0], [0, 0, 1, 0]],
         D=[[0], [0]],
         name="inverted_pendulum_cart",
@@ -656,11 +640,11 @@ def inverted_pendulum_cart_friction(
     d: float = 1.0,
     ts: float = 0.05,
 ) -> tuple[ContinuousStateSpace, StateSpacePlant]:
-    """Inverted pendulum with cart friction ``d`` (``plantas_processos/pendulo_invertido2.m``).
+    """Pendulum on a cart with cart friction ``d``.
 
     Jacobian of ``dv/dt = p/M - d v/M - g m theta/M``,
-    ``dw/dt = p/(L M) - d v/(L M) - g theta (M+m)/(L M)`` (as written in the
-    source, including the sign of the gravity term).
+    ``dw/dt = p/(L M) - d v/(L M) - g theta (M+m)/(L M)``. Note the sign of the
+    gravity term: as written, ``theta`` is stable (pendulum hanging down).
 
     Returns
     -------
@@ -683,16 +667,15 @@ def inverted_pendulum_cart_friction(
 
 
 def cstr_narx() -> CstrParameters:
-    """CSTR parameters of ``identificação/narx/narx.m`` (``Da = Gamma = 0.072, B = 8, Beta = 0.3, Ts = 0.1``)."""
+    """Exothermic CSTR benchmark parameters (``Da = Gamma = 0.072, B = 8, Beta = 0.3, Ts = 0.1``)."""
     return CstrParameters()
 
 
 def cstr_narx_input(n_samples: int = 1200) -> np.ndarray:
-    """Open-loop input sequence of ``narx.m``.
+    """Multilevel open-loop test input for the CSTR.
 
-    MATLAB: ``u(1:300)=1; u(301:600)=2; u(601:901)=4; u(901:1100)=0;
-    u(1101:nit)=-1`` with ``nit = 1200``. The overlapping index 901 ends at 0,
-    so in 0-based indexing ``u[600:900] = 4`` and ``u[900] = 0``.
+    ``u = 1, 2, 4, 0, -1`` on samples ``[0, 300)``, ``[300, 600)``,
+    ``[600, 900)``, ``[900, 1100)`` and ``[1100, n_samples)``.
 
     Returns
     -------
@@ -712,7 +695,7 @@ def simulate_cstr(
     params: CstrParameters | None = None,
     x0: tuple[float, float] = (0.0, 0.0),
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Forward-Euler CSTR recursion of ``narx.m`` (``y = x2``, temperature).
+    """Forward-Euler CSTR recursion (``y = x2``, temperature).
 
     .. math::
         \\begin{aligned}
@@ -728,7 +711,7 @@ def simulate_cstr(
     params : CstrParameters, optional
         Defaults to :func:`cstr_narx`.
     x0 : tuple of float
-        Initial state ``(x1(0), x2(0))``; the source uses zeros and ``y(0) = 0``.
+        Initial state ``(x1(0), x2(0))`` (zeros: ``y(0) = 0``).
 
     Returns
     -------
@@ -793,11 +776,11 @@ def fopdt_test_plant(variant: str = "default") -> ContinuousTransferFunction:
 
 
 def armax_pulse_test_plant() -> TransferFunctionPlant:
-    """ARMAX model of the pulse test (``identificação/teste_impulso.m``), ``Ts = 0.01`` s.
+    """ARMAX model used for the pulse test, ``Ts = 0.01`` s.
 
     ``y(k) = -a1 y(k-1) - a2 y(k-2) + b0 u(k-1) + b1 u(k-2) + C(q^-1) e(k)``,
-    ``C(q^-1) = 1 - 0.2497 q^-1 + 0.0151 q^-2``. The source pulse input is
-    ``u(1:20)=0; u(21:30)=5; u(31:60)=0`` (``step_sequence(60, [(20, 5), (30, 0)])``).
+    ``C(q^-1) = 1 - 0.2497 q^-1 + 0.0151 q^-2``. Pulse input:
+    ``step_sequence(60, [(20, 5), (30, 0)])``.
     """
     return TransferFunctionPlant(
         a=[1.0, -1.532625442703579, 0.532678866672802],
@@ -810,12 +793,10 @@ def armax_pulse_test_plant() -> TransferFunctionPlant:
 
 
 def laguerre_demo_plant() -> TransferFunctionPlant:
-    """Second-order example plant of ``identificação/laguerre/lagdmodel.m``.
+    """Second-order example plant for Laguerre modelling (after Wang, 2009).
 
     ``G(z) = (z - 0.1) / ((z - 0.8)(z - 0.9)) = (q^-1 - 0.1 q^-2) / (1 - 1.7 q^-1 + 0.72 q^-2)``
-    (``numd = [1 -0.1]``, ``dend = conv([1 -0.8], [1 -0.9])``). The script only
-    uses the impulse response ``dimpulse(numd, dend, k)`` and defines no sampling
-    period, so ``ts = 1`` (time in samples).
+    Only its impulse response is used, so ``ts = 1`` (time in samples).
     """
     return TransferFunctionPlant(
         a=np.convolve([1.0, -0.8], [1.0, -0.9]),

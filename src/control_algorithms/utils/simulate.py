@@ -15,7 +15,7 @@ operator :math:`q^{-1}`::
 and the input enters as ``B(q^-1) u(k - nk)``. A "full" numerator ``b_full``
 already contains the ``nk`` leading zeros (``b_full = [0]*nk + b``).
 
-Continuous polynomials are stored in descending powers of ``s`` (MATLAB/scipy
+Continuous polynomials are stored in descending powers of ``s`` (scipy
 convention).
 """
 
@@ -373,7 +373,7 @@ def c2d_zoh_tf(
 
 
 def d2c_zoh(Ad: np.ndarray, Bd: np.ndarray, ts: float) -> tuple[np.ndarray, np.ndarray]:
-    """Inverse ZOH (MATLAB ``d2c(sys, 'zoh')``) for a state-space model.
+    """Inverse ZOH (discrete to continuous) for a state-space model.
 
     Uses ``logm([[Ad, Bd], [0, I]]) / ts = [[A, B], [0, 0]]``. Requires that
     ``Ad`` has no eigenvalues on the closed negative real axis.
@@ -546,7 +546,7 @@ def tf_matrix_to_ss(
 
     Each element ``(b_full, a)`` (ascending powers of ``q^{-1}``) gets its own
     controllable canonical block; the result is generally non-minimal (pass
-    it through :func:`minimal_realization` for the analogue of MATLAB's
+    it through :func:`minimal_realization` for the equivalent of a
     ``ss(Gz, 'min')``).
 
     Parameters
@@ -614,7 +614,7 @@ def minimal_realization(
     Br : np.ndarray, shape (r, nu)
     Cr : np.ndarray, shape (ny, r)
     Dr : np.ndarray, shape (ny, nu)
-        The state basis differs from MATLAB's; only input-output behavior
+        The state basis is one of many; only input-output behavior
         (Markov parameters) is preserved.
     """
     A = np.atleast_2d(np.asarray(A, dtype=float))

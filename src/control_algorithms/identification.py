@@ -9,17 +9,15 @@ zero (plant at rest) unless stated otherwise.
 
 1. Batch least squares -- ARX, FIR, MISO and MIMO ARX
 -----------------------------------------------------
-Notebook ``least_squares.ipynb``; sources ``identificação/minimos_quadrados.m``,
-``ARX.m``, ``MQ_coelho.m``, ``identi_com_prbs.m``, ``MQ_ident.m``,
-``identification_mimo_arx.m`` and ``teste_FIR.m``.
+Notebook ``least_squares.ipynb``.
 
 MISO ARX model with ``nu`` inputs::
 
     y(k) + a_1 y(k-1) + ... + a_na y(k-na)
         = sum_j  b_{j,0} u_j(k-nk_j) + ... + b_{j,nb_j-1} u_j(k-nk_j-nb_j+1) + e(k)
 
-``nb_j`` is the *number* of numerator coefficients of input ``j`` (MATLAB
-``arx`` convention) and ``nk_j`` its delay in samples. The parameter vector is
+``nb_j`` is the *number* of numerator coefficients of input ``j`` (as in
+Ljung, 1999) and ``nk_j`` its delay in samples. The parameter vector is
 ``theta = [a_1..a_na, b_{1,0}..b_{1,nb_1-1}, ..., b_{nu,0}..b_{nu,nb_nu-1}]``.
 
 :func:`arx_regressor`, :func:`arx_least_squares`, :func:`ls_parameter_covariance`,
@@ -28,8 +26,7 @@ MISO ARX model with ``nu`` inputs::
 
 2. Recursive least squares with exponential forgetting
 ------------------------------------------------------
-Notebook ``recursive_least_squares.ipynb``; sources
-``identificação/minimos_quadrados_recursivo.m`` and ``MQR_ident.m``.
+Notebook ``recursive_least_squares.ipynb``.
 Regressor (every input delayed by one sample, zeros for negative time)::
 
     phi(k) = [-y(k-1), ..., -y(k-ny), u_1(k-1), ..., u_1(k-nu_1), ..., u_m(k-nu_m)]
@@ -38,8 +35,7 @@ Regressor (every input delayed by one sample, zeros for negative time)::
 
 3. Extended recursive least squares for ARMAX models
 ----------------------------------------------------
-Notebook ``extended_rls_armax.ipynb``; sources ``identificação/MQRE.m`` and
-``teste_impulso.m``. Pseudo-linear regression with a-posteriori residuals as
+Notebook ``extended_rls_armax.ipynb``. Pseudo-linear regression with a-posteriori residuals as
 noise estimates for ``A(q^-1) y(k) = B(q^-1) u(k-nk) + C(q^-1) e(k)``.
 
 :class:`ExtendedRlsArmaxResult`, :func:`extended_rls_armax`,
@@ -47,10 +43,7 @@ noise estimates for ``A(q^-1) y(k) = B(q^-1) u(k-nk) + C(q^-1) e(k)``.
 
 4. State-space least squares with measured (finite-difference) states
 ---------------------------------------------------------------------
-Notebook ``state_space_least_squares.ipynb``; sources ``SS_mq/mq_nr_ee*.m``,
-``MQR_SS/ident_MQR_SS*.m``, ``MQR_SS/MQR_SS_WB*.m``, ``MQR_SS/MQ_SS_drone.m``,
-``plantas_processos/ident_MQR_SS_master.m``, ``plantas_processos/AIC_MQR_SS.m``
-and ``SS_mq/kalman_stochastic_gain.m``.
+Notebook ``state_space_least_squares.ipynb``.
 
 :class:`SSLSResult`, :func:`measured_state_matrix`,
 :func:`state_space_least_squares`, :func:`stochastic_kalman_gain`,
@@ -59,8 +52,7 @@ and ``SS_mq/kalman_stochastic_gain.m``.
 
 5. Ordinary MOESP subspace identification
 -----------------------------------------
-Notebook ``subspace_moesp.ipynb``; sources ``SS_mq/blkhank.m`` and
-``identificação/ident_functions/moesp.m`` (Yi Cao, 2008, after Katayama 2005).
+Notebook ``subspace_moesp.ipynb`` (after Katayama, 2005).
 :func:`block_hankel`, :func:`markov_parameters` and :func:`frequency_response`
 are shared with the past-output methods below.
 
@@ -71,9 +63,8 @@ are shared with the past-output methods below.
 
 6. Past-output subspace identification (PO-MOESP and N4SID)
 -----------------------------------------------------------
-Notebook ``subspace_past_output.ipynb``; sources ``SS_mq/estados.m`` /
-``estados1.m`` (PO-MOESP with the oblique projection coefficient
-``xi = R32 R22^+``) and ``SS_mq/estados4.m`` (N4SID, Van Overschee & De Moor
+Notebook ``subspace_past_output.ipynb``: PO-MOESP with the oblique
+projection coefficient ``xi = R32 R22^+`` and N4SID (Van Overschee & De Moor,
 Algorithm 1 with state sequences). Both use :func:`block_hankel`.
 
 :func:`po_moesp`, :func:`n4sid`.
@@ -81,7 +72,7 @@ Algorithm 1 with state sequences). Both use :func:`block_hankel`.
 7. Step-response (characteristic-point) identification -- FOPDT / SOPDT
 -----------------------------------------------------------------------
 Notebook ``fopdt_step_response.ipynb``.
-``stepinfo`` metrics from samples, ``zeta``/``omega_n`` from overshoot and peak
+Step-response metrics from samples, ``zeta``/``omega_n`` from overshoot and peak
 time, Mollenkamp three-point SOPDT fit, Smith two-point FOPDT fit, Pade
 approximation of the dead time and fit metrics. When continuous evaluators of
 the response are passed (``response``/``impulse``), characteristic times are
@@ -94,8 +85,7 @@ refined to machine precision by bisection (``scipy.linalg.expm`` only).
 
 8. Polynomial NARX with forward orthogonal least squares
 --------------------------------------------------------
-Notebook ``polynomial_narx.ipynb``; sources ``identificação/narx/narx.m`` and
-``MQ_ident.m`` (option 3). A *term* (monomial) is a tuple of ``(signal, lag)``
+Notebook ``polynomial_narx.ipynb``. A *term* (monomial) is a tuple of ``(signal, lag)``
 pairs with ``signal in {"y", "u"}`` and ``lag >= 1``; the constant term is
 ``()``. For example ``(("y", 1), ("u", 1))`` is ``y(k-1) u(k-1)``.
 
@@ -105,8 +95,7 @@ pairs with ``signal in {"y", "u"}`` and ``lag >= 1``; the constant term is
 
 9. Discrete Laguerre orthonormal basis
 --------------------------------------
-Notebook ``laguerre_basis.ipynb``; sources ``identificação/laguerre/lagd.m``
-and ``lagdmodel.m`` (Wang, 2009).
+Notebook ``laguerre_basis.ipynb`` (after Wang, 2009).
 
 :func:`laguerre_network`, :func:`laguerre_functions`,
 :func:`laguerre_projection`, :func:`laguerre_regressor`,
@@ -235,7 +224,7 @@ def arx_regressor(
         Input delay(s) in samples (``nk >= 0``).
     zero_initial : bool, default True
         If True, every sample ``k = 0..N-1`` is a row and signals are taken as
-        zero for negative time (``MQ_coelho.m`` / ``ARX.m`` convention, exact
+        zero for negative time (exact
         when the experiment starts at rest). If False, only rows with all
         regressors inside the record are kept (``k >= n_max``).
 
@@ -373,7 +362,7 @@ def arx_predict(
     mode : {"one_step", "free_run"}
         ``one_step``: ``y_hat(k) = phi(k)^T theta`` with *measured* past outputs.
         ``free_run``: past outputs replaced by the model's own outputs
-        (MATLAB ``dlsim``).
+        (simulation driven by the model's own past outputs).
 
     Returns
     -------
@@ -417,7 +406,7 @@ def fir_least_squares(
     nb : int
         Number of impulse-response coefficients.
     nk : int, default 0
-        Delay (``teste_FIR.m`` uses ``nk = 0``).
+        Input delay in samples (``nk = 0`` lets ``u(k)`` act on ``y(k)``).
     zero_initial : bool, default True
 
     Returns
@@ -550,8 +539,8 @@ def rls_forgetting(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Recursive least-squares identification of a (MISO) ARX model.
 
-    Reproduces ``MQR_ident.m`` (defaults ``P0 = 1000 I``, ``theta0 = 0.1``) and,
-    with ``ny=2, nu=2, lam=0.9, theta0=0, k_start=2``, ``minimos_quadrados_recursivo.m``.
+    Defaults ``P0 = 1000 I`` and ``theta0 = 0.1``; ``k_start`` skips the first
+    updates while the regressor still contains zero-padded samples.
     After ``m = t - k_start + 1`` updates the estimate equals the minimiser of
     ``sum lam^(t-k) (y(k) - phi(k)^T theta)^2 + lam^m (theta - theta0)^T P0^-1 (theta - theta0)``.
 
@@ -566,7 +555,7 @@ def rls_forgetting(
     nu : int or sequence of int
         Number of lags of each input (scalar: same for all inputs).
     lam : float, default 1.0
-        Forgetting factor, ``0 < lam <= 1`` (``MQR_ident.m`` asks for ``0.9 <= lam <= 1``).
+        Forgetting factor, ``0 < lam <= 1`` (``0.9 <= lam <= 1`` in practice).
     p0 : float or np.ndarray, shape (n, n), default 1000.0
         Initial covariance; a scalar means ``p0 * I``.
     theta0 : float or np.ndarray, shape (n,), default 0.1
@@ -632,12 +621,12 @@ class ExtendedRlsArmaxResult:
         Estimate after the update at each sample (zeros before ``start``).
     prior_error : np.ndarray, shape (N,)
         A-priori prediction error ``eps(k) = y(k) - phi^T(k) theta(k-1)``
-        (``e`` in ``MQRE.m``).
+        (prediction error).
     posterior_residual : np.ndarray, shape (N,)
         A-posteriori residual ``w(k) = y(k) - phi^T(k) theta(k)`` used as the
-        noise estimate in later regressors (``W`` in ``MQRE.m``).
+        noise estimate in later regressors.
     y_prior : np.ndarray, shape (N,)
-        A-priori prediction ``phi^T(k) theta(k-1)`` (``Yhat`` in ``MQRE.m``).
+        A-priori prediction ``phi^T(k) theta(k-1)``.
     trace_p : np.ndarray, shape (N,)
         ``trace(P(k))`` after each update.
     """
@@ -671,7 +660,7 @@ def extended_rls_armax(
 
     ``phi(k) = [-y(k-1..k-na), u(k-nk..k-nk-nb+1), w(k-1..k-nc)]^T``
 
-    where ``w`` are the a-posteriori residuals, exactly as in ``MQRE.m``::
+    where ``w`` are the a-posteriori residuals::
 
         eps(k)   = y(k) - phi^T theta(k-1)
         K(k)     = P phi / (lambda + phi^T P phi)
@@ -695,7 +684,7 @@ def extended_rls_armax(
         Initial estimate (zeros by default).
     start : int, optional
         First updated sample (0-based). Defaults to ``max(na, nk + nb - 1, nc)``;
-        ``MQRE.m`` uses ``t = 5`` (1-based), i.e. ``start = 4``.
+        A later start (e.g. ``start = 4``) simply skips a few samples.
 
     Returns
     -------
@@ -816,7 +805,7 @@ def measured_state_matrix(y: np.ndarray, n: int, ts: float) -> np.ndarray:
 
     For output ``i`` the block is ``[y_i, D y_i, D^2 y_i, ..., D^{n-1} y_i]`` with
     ``D z(k) = (z(k) - z(k-1)) / ts`` and ``D z(0) = 0`` (plant assumed at rest),
-    exactly as the loop of ``ident_MQR_SS_master.m``.
+    sample by sample.
 
     Parameters
     ----------
@@ -900,9 +889,9 @@ def state_space_least_squares(
 ) -> SSLSResult:
     """Least-squares identification of ``(A, B, C)`` from measured states.
 
-    ``method="batch"`` solves the normal equations of ``mq_nr_ee.m`` / ``MQ_SS_drone.m``:
+    ``method="batch"`` solves the normal equations:
     ``x(k) = A x(k-1) + B u(k-1) + w(k)``. ``method="recursive"`` runs the extended
-    RLS of ``ident_MQR_SS_master.m``, whose regressor also contains the previous
+    RLS whose regressor also contains the previous
     a-posteriori residual, ``x(k) = A x(k-1) + B u(k-1) + Gamma w(k-1) + w(k)``.
     ``C`` is the least-squares map from the measured state to the output.
 
@@ -917,8 +906,7 @@ def state_space_least_squares(
     method : {"batch", "recursive"}
     residual : {"state", "output", None}
         Recursive method only: residual fed back in the regressor, the full state
-        residual (``ident_MQR_SS_master.m``, ``MQR_SS_WB.m``), its output
-        projection ``C w`` (``MQR_SS_WB_2.m``) or none (``plantas_processos/MQR_SS.m``).
+        residual, its output projection ``C w`` or none.
     p0 : float
         Initial covariance ``P(0) = p0 I`` (recursive).
     theta0 : float
@@ -996,13 +984,13 @@ def stochastic_kalman_gain(
     p0: float = 100.0,
     max_iter: int = 4000,
     tol: float = 1e-13,
-    script_recursion: bool = False,
+    one_sided_cross_term: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Steady-state one-step predictor gain by iterating the Riccati difference equation.
 
     ``P <- A P A^T + Q - (A P C^T + S)(C P C^T + R)^{-1}(A P C^T + S)^T`` from
     ``P(0) = p0 I``; ``L = (A P C^T + S)(C P C^T + R)^{-1}``
-    (``SS_mq/kalman_stochastic_gain.m`` with ``Q = G R G^T``, ``S = G R``).
+    (with ``Q = G R G^T``, ``S = G R`` for an innovations-form noise model).
 
     Parameters
     ----------
@@ -1015,13 +1003,13 @@ def stochastic_kalman_gain(
     S : np.ndarray, shape (nx, ny), optional
         Cross covariance ``E[w v^T]`` (zero by default).
     p0 : float
-        ``P(0) = p0 I`` (the script uses 100).
+        ``P(0) = p0 I``.
     max_iter : int
-        Maximum iterations (the script runs exactly 4000).
+        Maximum iterations.
     tol : float
         Stop when ``max|P(k) - P(k-1)| <= tol * max(1, max|P(k)|)``.
-    script_recursion : bool
-        If true, reproduce the script literally: cross term on one side of the
+    one_sided_cross_term : bool
+        If true, use the simplified recursion: cross term on one side of the
         update only and gain ``A P C^T (C P C^T + R)^{-1}`` (identical to the
         correct form only when ``S = 0``).
 
@@ -1043,7 +1031,7 @@ def stochastic_kalman_gain(
     for n_iter in range(1, max_iter + 1):
         apc = A @ P @ C.T
         innov = C @ P @ C.T + R
-        if script_recursion:
+        if one_sided_cross_term:
             P_new = A @ P @ A.T + Q - apc @ np.linalg.solve(innov, (apc + S).T)
         else:
             P_new = A @ P @ A.T + Q - (apc + S) @ np.linalg.solve(innov, (apc + S).T)
@@ -1053,7 +1041,7 @@ def stochastic_kalman_gain(
         if done:
             break
     innov = C @ P @ C.T + R
-    cross = A @ P @ C.T if script_recursion else A @ P @ C.T + S
+    cross = A @ P @ C.T if one_sided_cross_term else A @ P @ C.T + S
     L = np.linalg.solve(innov.T, cross.T).T
     return L, P, n_iter
 
@@ -1093,21 +1081,21 @@ def kalman_one_step_predictor(
 
 
 def ss_quality_indices(y: np.ndarray, y_hat: np.ndarray, n: int, n_params: int) -> dict[str, np.ndarray | float]:
-    """Quality indices of ``ident_MQR_SS_master.m`` / ``AIC_MQR_SS.m`` (corrected).
+    """Quality indices of a state-space model: MSE, penalized MSE, AIC, R^2 and fit.
 
     Parameters
     ----------
     y, y_hat : np.ndarray, shape (N,) or (N, ny)
         Measured and simulated outputs.
     n : int
-        Order per output (penalty of the script's AIC).
+        Order per output (penalty of the penalized MSE).
     n_params : int
         Number of estimated parameters ``d`` (standard AIC).
 
     Returns
     -------
     dict
-        ``mse`` (ny,), ``mse_total`` (script ``emq_``), ``aic_script = (1 + n/N) mse_total``,
+        ``mse`` (ny,), ``mse_total``, ``mse_penalized = (1 + n/N) mse_total``,
         ``aic = N ln det(E^T E / N) + 2 d``, ``r2`` (ny,) in %, ``fit`` (ny,) NRMSE fit in %.
     """
     y = _as_columns(y)
@@ -1120,7 +1108,7 @@ def ss_quality_indices(y: np.ndarray, y_hat: np.ndarray, n: int, n_params: int) 
     return {
         "mse": sse / N,
         "mse_total": mse_total,
-        "aic_script": (1.0 + n / N) * mse_total,
+        "mse_penalized": (1.0 + n / N) * mse_total,
         "aic": N * logdet + 2.0 * n_params,
         "r2": 100.0 * (1.0 - sse / sst),
         "fit": 100.0 * (1.0 - np.sqrt(sse) / np.sqrt(sst)),
@@ -1136,7 +1124,7 @@ def order_selection_aic(
     orders: tuple[int, ...] = (1, 2, 3, 4),
     **kwargs: object,
 ) -> dict[str, np.ndarray]:
-    """Order sweep of ``AIC_MQR_SS.m``: identify for each ``n``, free-run on validation data.
+    """Order sweep: identify for each ``n``, free-run on validation data.
 
     Parameters
     ----------
@@ -1153,14 +1141,14 @@ def order_selection_aic(
     Returns
     -------
     dict of np.ndarray
-        ``orders``, ``aic_script``, ``aic``, ``mse_total`` of shape (n_orders,) and
-        ``r2``, ``fit`` of shape (n_orders, ny); ``best_aic`` / ``best_aic_script``
+        ``orders``, ``mse_penalized``, ``aic``, ``mse_total`` of shape (n_orders,) and
+        ``r2``, ``fit`` of shape (n_orders, ny); ``best_aic`` / ``best_mse_penalized``
         are the selected orders.
     """
     y_id, u_id, y_val, u_val = map(_as_columns, (y_id, u_id, y_val, u_val))
     y_all = np.vstack([y_id, y_val])
     n_id = y_id.shape[0]
-    out: dict[str, list] = {k: [] for k in ("aic_script", "aic", "mse_total", "r2", "fit")}
+    out: dict[str, list] = {k: [] for k in ("mse_penalized", "aic", "mse_total", "r2", "fit")}
     for n in orders:
         res = state_space_least_squares(y_id, u_id, n, ts, **kwargs)
         x = measured_state_matrix(y_all, n, ts)[n_id].copy()
@@ -1176,7 +1164,7 @@ def order_selection_aic(
     result = {k: np.asarray(v) for k, v in out.items()}
     result["orders"] = np.asarray(orders)
     result["best_aic"] = np.asarray(orders[int(np.argmin(result["aic"]))])
-    result["best_aic_script"] = np.asarray(orders[int(np.argmin(result["aic_script"]))])
+    result["best_mse_penalized"] = np.asarray(orders[int(np.argmin(result["mse_penalized"]))])
     return result
 
 
@@ -1184,12 +1172,12 @@ def order_selection_aic(
 # 5. Ordinary MOESP subspace identification
 # ---------------------------------------------------------------------------
 def block_hankel(y: np.ndarray, i: int, j: int) -> np.ndarray:
-    """Block Hankel matrix with ``i`` block rows and ``j`` columns (``blkhank.m``).
+    """Block Hankel matrix with ``i`` block rows and ``j`` columns.
 
     Parameters
     ----------
     y : np.ndarray, shape (l, nd) or (nd, l)
-        Signal with ``l`` channels and ``nd`` samples. As in ``blkhank.m``, the
+        Signal with ``l`` channels and ``nd`` samples. The
         array is transposed when it has more rows than columns, so both the
         channel-by-time and the time-by-channel layouts are accepted.
     i : int
@@ -1205,7 +1193,7 @@ def block_hankel(y: np.ndarray, i: int, j: int) -> np.ndarray:
     Raises
     ------
     ValueError
-        Same three checks as ``blkhank.m``: ``i < 0``, ``j < 0``, ``j > nd - i + 1``.
+        Raises if ``i < 0``, ``j < 0``, ``j > nd - i + 1``.
     """
     y = np.atleast_2d(np.asarray(y, dtype=float))
     l, nd = y.shape
@@ -1231,7 +1219,7 @@ class MoespResult:
     Attributes
     ----------
     singular_values : np.ndarray, shape (d * ny,)
-        Singular values of ``L22`` (``ss`` in ``moesp.m``).
+        Singular values of ``L22``.
     U1 : np.ndarray, shape (d * ny, d * ny)
         Left singular vectors of ``L22``.
     L : np.ndarray, shape (d * (nu + ny), d * (nu + ny))
@@ -1248,7 +1236,7 @@ class MoespResult:
     ny: int
 
     def state_space(self, n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """``[A, B, C, D] = ssfun(n)`` of ``moesp.m``; see :func:`moesp_state_space`."""
+        """``A, B, C, D`` of order ``n``; see :func:`moesp_state_space`."""
         return moesp_state_space(self, n)
 
 
@@ -1288,7 +1276,7 @@ def moesp(y: np.ndarray, u: np.ndarray, d: int) -> MoespResult:
 
 
 def moesp_state_space(res: MoespResult, n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Extract ``A, B, C, D`` of order ``n`` exactly as ``ssmat`` in ``moesp.m``.
+    """Extract ``A, B, C, D`` of order ``n`` (Katayama, 2005).
 
     Parameters
     ----------
@@ -1388,12 +1376,12 @@ def frequency_response(A: np.ndarray, B: np.ndarray, C: np.ndarray, D: np.ndarra
 # 6. Past-output subspace identification (PO-MOESP and N4SID)
 # ---------------------------------------------------------------------------
 def _pinv(M: np.ndarray) -> np.ndarray:
-    """Pseudo-inverse with MATLAB's default tolerance ``max(size) * eps * sigma_max``."""
+    """Pseudo-inverse with tolerance ``max(size) * eps * sigma_max``."""
     return np.linalg.pinv(M, rcond=max(M.shape) * np.finfo(float).eps)
 
 
 def _lq(M: np.ndarray) -> np.ndarray:
-    """Lower-triangular factor ``L`` of ``M = L Q`` (MATLAB ``qr(M', 0)'``)."""
+    """Lower-triangular factor ``L`` of ``M = L Q`` (from the QR factorization of ``M^T``)."""
     return np.linalg.qr(M.T, mode="r").T
 
 
@@ -1406,7 +1394,7 @@ def po_moesp(
     markov_cols: int = 2,
     weighting: str = "xi",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """PO-MOESP with the oblique-projection coefficient (``estados.m``).
+    """PO-MOESP with the oblique-projection coefficient.
 
     Builds ``2k`` block rows, takes the LQ factor of ``[Uf; Up; Yp; Yf]``,
     computes ``xi = R32 R22^+`` (the coefficient of the past data in the
@@ -1425,11 +1413,11 @@ def po_moesp(
         Model order (``n <= l * markov_rows`` and ``n < l * k``).
     markov_rows, markov_cols : int
         Size of the block-Hankel matrix of Markov parameters used for ``B``
-        (``estados.m`` uses 3 x 2, i.e. ``G1..G4``); needs
+        (e.g. 3 x 2); needs
         ``markov_rows + markov_cols <= k``.
     weighting : {"xi", "r32"}
         Matrix whose SVD gives the extended observability matrix:
-        ``"xi"`` = ``R32 R22^+`` (``estados.m``, default) or ``"r32"`` =
+        ``"xi"`` = ``R32 R22^+`` (default) or ``"r32"`` =
         ``R32`` (Verhaegen's PO-MOESP; same column space, lower variance).
 
     Returns
@@ -1482,7 +1470,7 @@ def po_moesp(
 def n4sid(
     u: np.ndarray, y: np.ndarray, i: int, n: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """N4SID with state sequences (``estados4.m``; Van Overschee & De Moor Alg. 1).
+    """N4SID with state sequences (Van Overschee & De Moor, Algorithm 1).
 
     The data are scaled by ``1/sqrt(j)`` so that ``R R^T`` is the sample
     covariance. Oblique projections ``O_i = Yf /_{Uf} Wp`` and
@@ -2043,7 +2031,7 @@ def narx_regressor(
     """Polynomial NARX regressor matrix (monomial dictionary evaluated on data).
 
     Past samples before ``k = 0`` are taken as zero, exactly like the
-    zero-padded first rows of ``PHI_n`` in ``narx.m``; drop the first
+    zero-padded first rows; drop the first
     ``max_lag`` rows if that transient is unwanted.
 
     Parameters
@@ -2053,7 +2041,7 @@ def narx_regressor(
     ny, nu, degree : int
         Dictionary size, used only when ``terms`` is None.
     terms : list of NarxTerm, optional
-        Explicit term list (e.g. the 8 fixed terms of ``narx.m``).
+        Explicit term list (e.g. a fixed set of terms).
     include_constant : bool
         Used only when ``terms`` is None.
 
@@ -2110,7 +2098,7 @@ def narx_simulate(
     terms : list of NarxTerm, length M
     u : np.ndarray, shape (N,)
     y_init : np.ndarray, shape (n_init,), optional
-        Initial outputs ``y(0..n_init-1)`` (zeros by default, as in ``narx.m``).
+        Initial outputs ``y(0..n_init-1)`` (zeros by default).
     n_init : int, optional
         Number of initial samples held at ``y_init`` (default: maximum lag).
     bound : float
@@ -2217,7 +2205,7 @@ def forward_ols_err(
 # 9. Discrete Laguerre orthonormal basis
 # ---------------------------------------------------------------------------
 def laguerre_network(a: float, n_terms: int) -> tuple[np.ndarray, np.ndarray]:
-    """Discrete Laguerre network matrices of ``lagd.m``.
+    """Discrete Laguerre network matrices (Wang, 2009).
 
     The Laguerre functions satisfy ``L(k + 1) = A_l L(k)`` with
     ``L(k) = [l_1(k), ..., l_N(k)]^T``.
@@ -2294,7 +2282,7 @@ def laguerre_projection(h: np.ndarray, a: float, n_terms: int, exact: bool = Tru
     exact : bool, default True
         ``True`` solves the finite-horizon normal equations
         ``(sum_k L L^T) c = sum_k L h``; ``False`` uses the plain projection
-        ``c_i = sum_k l_i(k) h(k)`` of ``lagdmodel.m``.
+        ``c_i = sum_k l_i(k) h(k)``.
 
     Returns
     -------

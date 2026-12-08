@@ -112,14 +112,10 @@ def prbs_with_hold(
     hold: int = 1,
     n_initial: int = 50,
 ) -> np.ndarray:
-    """PRBS preceded by a constant rest period (``create_prbs`` in ``identi_com_prbs.m``).
+    """PRBS preceded by a constant rest period.
 
-    ``identi_com_prbs.m`` calls ``create_prbs(0, 1.8, 0, 9, 1, nit, 50)``; the
-    function body is not part of the source tree, so the argument meaning is
-    inferred as ``(low, high, initial_value, n_bits, hold, n_samples,
-    n_initial)``: ``n_initial`` samples at ``initial_value`` followed by a
-    ``n_bits`` shift-register PRBS between ``low`` and ``high`` with ``hold``
-    samples per bit.
+    ``n_initial`` samples at ``initial_value`` followed by an ``n_bits``
+    shift-register PRBS between ``low`` and ``high`` with ``hold`` samples per bit.
 
     Parameters
     ----------
@@ -154,9 +150,9 @@ def random_binary(
     low: float = 0.5,
     p_low: float = 0.2,
 ) -> np.ndarray:
-    """Independent random binary signal (``MQ_coelho.m``).
+    """Independent random binary signal.
 
-    Reproduces ``if rand > 0.2, u = 2; else u = 0.5; end`` sample by sample.
+    Each sample is ``low`` with probability ``p_low`` and ``high`` otherwise.
 
     Parameters
     ----------
@@ -183,9 +179,9 @@ def square_wave(
     n_initial: int = 50,
     initial_value: float = 0.0,
 ) -> np.ndarray:
-    """Square wave with an initial rest period (the loop in ``identi_com_prbs.m``).
+    """Square wave with an initial rest period.
 
-    Reproduces the MATLAB counter exactly: ``x = 1; j = 1``; for each sample
+    Counter convention: ``x = 1; j = 1``; for each sample
     after the rest period output ``+amplitude`` if ``x == 1`` else
     ``-amplitude``, then ``j = j + 1`` and, if ``j > half_period``, flip ``x``
     and reset ``j = 0``. Hence the first half cycle lasts ``half_period``
@@ -239,7 +235,7 @@ def step_sequence(
 
     Examples
     --------
-    MATLAB ``u(1:300)=1; u(301:600)=2`` is
+    ``u = 1`` on samples ``[0, 300)`` and ``u = 2`` on ``[300, 600)`` is
     ``step_sequence(600, [(0, 1.0), (300, 2.0)])``.
     """
     u = np.full(n_samples, float(initial_value))
