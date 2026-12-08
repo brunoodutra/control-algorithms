@@ -80,7 +80,7 @@ Algorithm 1 with state sequences). Both use :func:`block_hankel`.
 
 7. Step-response (characteristic-point) identification -- FOPDT / SOPDT
 -----------------------------------------------------------------------
-Notebook ``fopdt_step_response.ipynb``; source ``identificação/FOPDT_molekamp.m``.
+Notebook ``fopdt_step_response.ipynb``.
 ``stepinfo`` metrics from samples, ``zeta``/``omega_n`` from overshoot and peak
 time, Mollenkamp three-point SOPDT fit, Smith two-point FOPDT fit, Pade
 approximation of the dead time and fit metrics. When continuous evaluators of
@@ -1650,8 +1650,8 @@ def crossing_time(
         Crossing level (same units as ``y``).
     method : {"linear", "previous_sample"}
         ``"linear"`` interpolates between the bracketing samples.
-        ``"previous_sample"`` reproduces ``FOPDT_molekamp.m``:
-        ``i = find(y > Y); t(i(1) - 1)`` (or ``t(i(1))`` when ``i(1) = 1``).
+        ``"previous_sample"`` takes the last sample below the level (a bias of
+        up to one sampling period; the first sample if it already exceeds it).
     response : callable, optional
         Continuous step response; if given, the crossing is refined by
         bisection between the two bracketing samples (``method`` ignored).
@@ -1686,7 +1686,7 @@ def step_info(
     response: Scalar | None = None,
     impulse: Scalar | None = None,
 ) -> dict[str, float]:
-    """Step-response characteristics (MATLAB ``stepinfo`` conventions, sample based).
+    """Step-response characteristics (usual ``stepinfo`` definitions, sample based).
 
     Parameters
     ----------
@@ -1701,7 +1701,7 @@ def step_info(
         Continuous step/impulse responses. If both are given and the response
         overshoots, the peak time is refined by bisection on ``h(t) = 0``
         between the samples around the discrete maximum and the peak value is
-        evaluated there (rise/settling times stay sample based, as in MATLAB).
+        evaluated there (rise/settling times stay sample based).
 
     Returns
     -------
@@ -1771,7 +1771,7 @@ def fit_second_order_overshoot(
     response: Scalar | None = None,
     impulse: Scalar | None = None,
 ) -> dict[str, object]:
-    """Second-order model ``K wn^2 / (s^2 + 2 zeta wn s + wn^2)`` from ``stepinfo`` (``G_est1``).
+    """Second-order model ``K wn^2 / (s^2 + 2 zeta wn s + wn^2)`` from overshoot and peak time.
 
     Parameters
     ----------
@@ -1806,19 +1806,19 @@ def fit_sopdt_mollenkamp(
     t: np.ndarray,
     y: np.ndarray,
     u_final: float = 1.0,
-    crossing: str = "previous_sample",
-    zeta_constant: float = 0.085,
+    crossing: str = "linear",
+    zeta_constant: float = 0.0805,
     overshoot_tol: float = 1e-9,
     y_final: float | None = None,
     response: Scalar | None = None,
     impulse: Scalar | None = None,
 ) -> dict[str, object]:
-    """Mollenkamp three-point SOPDT fit, exactly as in ``FOPDT_molekamp.m``.
+    """Mollenkamp three-point SOPDT fit (Smith & Corripio correlations).
 
     ``x = (t2 - t1)/(t3 - t1)`` with ``t1, t2, t3`` the 15/45/75 % times,
-    ``zeta = (c0 - 5.547 (0.475 - x)^2) / (x - 0.356)`` (script: ``c0 = 0.085``;
-    Smith & Corripio print ``0.0805``). If ``zeta < 1`` the script replaces it by
-    the overshoot formula; ``f2 = 0.708 * 2.811^zeta`` (``zeta < 1``) or
+    ``zeta = (c0 - 5.547 (0.475 - x)^2) / (x - 0.356)`` with ``c0 = 0.0805``.
+    If ``zeta < 1`` and the response overshoots, ``zeta`` is replaced by the
+    (exact) overshoot formula; ``f2 = 0.708 * 2.811^zeta`` (``zeta < 1``) or
     ``2.6 zeta - 0.6``; ``wn = f2/(t3 - t1)``; ``f3 = 0.922 * 1.66^zeta``;
     ``theta = t2 - f3/wn``; model ``K/((tau1 s+1)(tau2 s+1)) e^{-|theta| s}``
     (``zeta >= 1``) or ``K wn^2/(s^2 + 2 zeta wn s + wn^2) e^{-|theta| s}``.
@@ -1828,15 +1828,14 @@ def fit_sopdt_mollenkamp(
     t, y : np.ndarray, shape (N,)
         Step response from rest; ``y[-1]`` must be the steady state.
     u_final : float, default 1
-    crossing : {"previous_sample", "linear"}
+    crossing : {"linear", "previous_sample"}
         Crossing-time rule (see :func:`crossing_time`).
-    zeta_constant : float, default 0.085
+    zeta_constant : float, default 0.0805
     overshoot_tol : float, default 1e-9
         Relative overshoot below which the response is treated as monotone;
-        the overshoot replacement is then skipped (the script would produce
-        ``log(0)`` = NaN).
+        the overshoot replacement is then skipped (``log(0)`` is undefined).
     y_final : float, optional
-        Steady state (default ``y[-1]``, i.e. MATLAB ``y(end)``).
+        Steady state (default ``y[-1]``).
     response, impulse : callable, optional
         Continuous responses: crossing times and the peak are refined by bisection.
 

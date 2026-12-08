@@ -878,15 +878,15 @@ def test_step_two_point_exact_at_any_levels(levels: tuple[float, float]) -> None
     assert err < 1e-10
 
 
-def test_step_mollenkamp_reproduces_script_on_default_plant() -> None:
+def test_step_mollenkamp_hand_computed_on_default_plant() -> None:
     p = fopdt_test_plant("default")
     t = _step_grid(30.0)
     y = step_response_continuous(p.num, p.den, t, p.delay)
-    fit = ident.fit_sopdt_mollenkamp(t, y)
+    fit = ident.fit_sopdt_mollenkamp(t, y, crossing="previous_sample")
     # previous-sample crossings on the 0.01 s grid
     assert (fit["t1"], fit["t2"], fit["t3"]) == pytest.approx((0.54, 1.09, 1.91), abs=1e-12)
     x = (1.09 - 0.54) / (1.91 - 0.54)
-    zeta = (0.085 - 5.547 * (0.475 - x) ** 2) / (x - 0.356)
+    zeta = (0.0805 - 5.547 * (0.475 - x) ** 2) / (x - 0.356)
     wn = (2.6 * zeta - 0.6) / (1.91 - 0.54)
     theta = 1.09 - 0.922 * 1.66**zeta / wn
     assert fit["zeta"] == pytest.approx(zeta, abs=1e-12)

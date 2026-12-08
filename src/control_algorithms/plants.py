@@ -774,13 +774,13 @@ _FOPDT_VARIANTS: dict[str, tuple[list[float], list[float], float]] = {
 
 
 def fopdt_test_plant(variant: str = "default") -> ContinuousTransferFunction:
-    """Continuous test plants of ``identificação/FOPDT_molekamp.m``.
+    """Continuous test plants for step-response (FOPDT/SOPDT) identification.
 
     Parameters
     ----------
     variant : str
-        ``"default"`` -- ``15 (s+2.5) / ((s+1)(s+3)^2(s+5))`` (active line);
-        commented alternatives: ``"second_order_lag_delay"``
+        ``"default"`` -- ``15 (s+2.5) / ((s+1)(s+3)^2(s+5))``;
+        alternatives: ``"second_order_lag_delay"``
         (``e^{-s}/((s+1)(0.1s+1))``), ``"underdamped_delay"``
         (``2 e^{-s}/(s^2+1.2s+9)``), ``"third_order_lag_delay"``
         (``2 e^{-s}/((6s+1)(4s+1)(2s+1))``), ``"third_order_lag"`` (same,
