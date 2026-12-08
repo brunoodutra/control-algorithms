@@ -798,7 +798,8 @@ def laguerre_demo_plant() -> TransferFunctionPlant:
     """Second-order example plant for Laguerre modelling (after Wang, 2009).
 
     ``G(z) = (z - 0.1) / ((z - 0.8)(z - 0.9)) = (q^-1 - 0.1 q^-2) / (1 - 1.7 q^-1 + 0.72 q^-2)``
-    Only its impulse response is used, so ``ts = 1`` (time in samples).
+    Used for Laguerre modelling and as the stable example of the pole-cancellation
+    PID notebook; ``ts = 1`` (time in samples).
     """
     return TransferFunctionPlant(
         a=np.convolve([1.0, -0.8], [1.0, -0.9]),
@@ -810,7 +811,7 @@ def laguerre_demo_plant() -> TransferFunctionPlant:
 
 
 def integrating_servo_plant() -> TransferFunctionPlant:
-    """Identified servo position model with an integrator, ``Ts = 0.02`` s.
+    """Identified second-order model with an integrator (servo benchmark), ``Ts = 0.02`` s.
 
     ``A(q^-1) = (1 - q^-1)(1 - 0.4662 q^-1) = 1 - 1.4662 q^-1 + 0.4662 q^-2``,
     ``B(q^-1) = 0.006341 + 0.01433 q^-1`` (``nk = 1``, zero at ``z = -2.26``),
