@@ -58,6 +58,7 @@ __all__ = [
     "armax_pulse_test_plant",
     "laguerre_demo_plant",
     "integrating_servo_plant",
+    "underdamped_second_order_plant",
 ]
 
 
@@ -798,8 +799,7 @@ def laguerre_demo_plant() -> TransferFunctionPlant:
     """Second-order example plant for Laguerre modelling (after Wang, 2009).
 
     ``G(z) = (z - 0.1) / ((z - 0.8)(z - 0.9)) = (q^-1 - 0.1 q^-2) / (1 - 1.7 q^-1 + 0.72 q^-2)``
-    Used for Laguerre modelling and as the stable example of the pole-cancellation
-    PID notebook; ``ts = 1`` (time in samples).
+    Only its impulse response is used, so ``ts = 1`` (time in samples).
     """
     return TransferFunctionPlant(
         a=np.convolve([1.0, -0.8], [1.0, -0.9]),
@@ -825,3 +825,12 @@ def integrating_servo_plant() -> TransferFunctionPlant:
         c=[1.0, -0.2497, 0.0151],
         name="integrating_servo_plant",
     )
+
+
+def underdamped_second_order_plant() -> ContinuousTransferFunction:
+    """Underdamped second-order test plant ``G(s) = 4 / (s^2 + 1.2 s + 4)``.
+
+    Unit static gain, ``omega_n = 2`` rad/s, ``zeta = 0.3``; discretize with
+    :meth:`ContinuousTransferFunction.discretize` (``Ts = 0.05`` s in the PID notebooks).
+    """
+    return ContinuousTransferFunction(num=[4.0], den=[1.0, 1.2, 4.0], name="underdamped_second_order_plant")

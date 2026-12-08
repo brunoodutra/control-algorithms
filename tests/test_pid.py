@@ -9,14 +9,14 @@ import numpy as np
 import pytest
 
 from control_algorithms import pid
-from control_algorithms.plants import integrating_servo_plant, laguerre_demo_plant
+from control_algorithms.plants import integrating_servo_plant, underdamped_second_order_plant
 from control_algorithms.utils.signals import step_sequence
 
 TOL = 1e-10
 
 
 def _stable() -> tuple[np.ndarray, np.ndarray, float]:
-    p = laguerre_demo_plant()
+    p = underdamped_second_order_plant().discretize(0.05)
     return np.asarray(p.a), np.asarray(p.b), p.ts
 
 
@@ -25,7 +25,7 @@ def _servo() -> tuple[np.ndarray, np.ndarray, float]:
     return np.asarray(p.a), np.asarray(p.b), p.ts
 
 
-CASES = [(_stable, 5.0), (_stable, 2.0), (_stable, 1.0), (_servo, 0.4)]
+CASES = [(_stable, 0.689), (_stable, 0.345), (_stable, 0.086), (_servo, 0.4)]
 
 
 @pytest.mark.parametrize(("plant", "tau"), CASES)
@@ -55,15 +55,15 @@ def test_integrating_plant_loses_integral_action_and_keeps_load_offset() -> None
 
 def test_reduced_poles_near_target_and_step_tracking() -> None:
     a, b, ts = _stable()
-    s = pid.pole_cancellation_pid(a, b, ts, 20.0)
+    s = pid.pole_cancellation_pid(a, b, ts, 1.378)
     dominant = np.max(np.roots([1.0, s[0] * b[0] - 1.0, s[0] * b[1]]).real)
-    assert abs(dominant - np.exp(-ts / 20.0)) < 1e-3
+    assert abs(dominant - np.exp(-ts / 1.378)) < 1e-3
     y, u = pid.simulate_velocity_pid(a, b, s, step_sequence(400, [(1, 1.0)]))
     assert abs(y[-1] - 1.0) < 1e-6
     assert abs(u[-1] - a.sum() / b.sum()) < 1e-6
 
 
-@pytest.mark.parametrize(("plant", "tau"), [(_stable, 5.0), (_stable, 2.0), (_servo, 0.4)])
+@pytest.mark.parametrize(("plant", "tau"), [(_stable, 0.689), (_stable, 0.086), (_servo, 0.4)])
 def test_against_python_control(plant, tau: float) -> None:
     warnings.filterwarnings("ignore", category=UserWarning, module="control")
     a, b, ts = plant()
