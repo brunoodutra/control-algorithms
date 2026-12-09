@@ -284,3 +284,5 @@ def test_dahlin_validation() -> None:
         pid.dahlin_controller(a, [1.0, -1.0], nk, ts, 0.5)
     with pytest.raises(ValueError):
         pid.dahlin_controller(a, b, nk, ts, 0.5, variant="other")
+    with pytest.raises(ValueError):
+        pid.dahlin_controller(a, np.r_[0.0, b], 1, ts, 0.5)      # delay given as leading zeros

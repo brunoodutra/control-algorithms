@@ -341,6 +341,8 @@ def dahlin_controller(
     b = np.asarray(b, dtype=float)
     if nk < 1:
         raise ValueError("nk must be >= 1.")
+    if b.size == 0 or b[0] == 0.0:
+        raise ValueError("b[0] = 0: put the delay in nk, not as leading zeros of b.")
     if tau_cl <= 0.0:
         raise ValueError("tau_cl must be positive.")
     b_sum = float(np.sum(b))
