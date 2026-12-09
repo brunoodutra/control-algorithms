@@ -184,6 +184,8 @@ def test_imc_pid_validation() -> None:
     with pytest.raises(ValueError):
         pid.imc_pid(k, [1.0, -1.0, 1.0], theta, 1.0)         # unstable
     with pytest.raises(ValueError):
+        pid.imc_pid(k, [-1.0, 1.0, 1.0], theta, 1.0)         # real root in the right half plane
+    with pytest.raises(ValueError):
         pid.imc_pid(k, den, theta, 0.0)
     with pytest.raises(ValueError):
         pid.imc_pid(k, den, -0.1, 1.0)

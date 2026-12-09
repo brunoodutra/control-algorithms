@@ -124,8 +124,8 @@ def imc_pid(gain: float, den: np.ndarray, theta: float, tau_c: float) -> tuple[f
     d = np.r_[np.zeros(3 - den.size), den] / den[-1]
     k_static = gain / den[-1]
     ti = d[1]
-    if ti <= 0.0:
-        raise ValueError("the model denominator must be stable (d_1/d_0 > 0).")
+    if ti <= 0.0 or d[0] < 0.0:
+        raise ValueError("the model denominator must be stable (d_1/d_0 > 0 and d_2/d_0 >= 0).")
     return float(ti / (k_static * (tau_c + theta))), float(ti), float(d[0] / ti)
 
 
