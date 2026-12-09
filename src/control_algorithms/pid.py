@@ -12,6 +12,10 @@ Notebook ``pid/dahlin_controller.ipynb``: Dahlin's direct-synthesis controller
 for ``A y(k) = B u(k - nk)`` (first-order closed loop with the plant delay) and
 two ringing-free variants, as polynomial controllers ``D_c u(k) = N_c e(k)``.
 
+Notebook ``pid/lqr_optimal_pid.ipynb``: PID as the LQR state feedback of the
+error dynamics of ``c/(s^2 + a1 s + a0)``, weights from the desired poles
+(Chang-Letov), digital I-PD implementation.
+
 Conventions: polynomials are coefficient arrays in powers of ``q^-1``
 (``a = [1, a_1, ..., a_na]``, ``b = [b_0, ..., b_nb]`` acting on ``u(k-1)``), and
 the controller is ``C(z) = S(z^-1) / (1 - z^-1)`` with
@@ -35,6 +39,10 @@ __all__ = [
     "simulate_velocity_pid",
     "dahlin_controller",
     "simulate_polynomial_controller",
+    "pid_from_poles",
+    "lqr_pid_weights",
+    "lqr_pid",
+    "simulate_velocity_ipd",
 ]
 
 
@@ -415,4 +423,144 @@ def simulate_polynomial_controller(
             if k - i >= 0:
                 acc -= den[i] * u[k - i]
         u[k] = acc / den[0]
+    return y, u
+
+
+def _error_model(c: float, den: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    den = np.asarray(den, dtype=float)
+    if den.size != 3 or den[0] == 0.0:
+        raise ValueError("den must be [1, a1, a0] (second order).")
+    a1, a0 = den[1] / den[0], den[2] / den[0]
+    a_m = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, -a0, -a1]])
+    b_m = np.array([[0.0], [0.0], [-c / den[0]]])
+    return a_m, b_m
+
+
+def pid_from_poles(c: float, den: np.ndarray, poles: np.ndarray) -> tuple[float, float, float]:
+    """PID gains placing the poles of ``c/(s^2 + a1 s + a0)`` under ``kp + ki/s + kd s``.
+
+    ``s^3 + (a1 + c kd) s^2 + (a0 + c kp) s + c ki = prod(s - alpha_i)``.
+
+    Parameters
+    ----------
+    c : float
+        Plant numerator (``den[0] = 1`` assumed after normalization).
+    den : np.ndarray, shape (3,)
+        ``[1, a1, a0]``.
+    poles : np.ndarray, shape (3,)
+        Desired closed-loop poles (complex ones in conjugate pairs).
+
+    Returns
+    -------
+    kp, ki, kd : float
+    """
+    den = np.asarray(den, dtype=float)
+    c = c / float(den[0])
+    den = den / float(den[0])
+    p = np.real(np.poly(np.asarray(poles, dtype=complex)))
+    return float((p[2] - den[2]) / c), float(p[3] / c), float((p[1] - den[1]) / c)
+
+
+def lqr_pid_weights(c: float, den: np.ndarray, poles: np.ndarray, r: float = 1.0) -> np.ndarray:
+    """Diagonal LQR weights for which the pole-placement PID is optimal (Chang-Letov).
+
+    Error state ``x = [e, de/dt, d2e/dt2]``, input ``du/dt``, cost
+    ``int x' Q x + r (du/dt)^2 dt``; with ``e_k`` the elementary symmetric
+    functions of ``alpha_i^2``: ``q1 = r e_3/c^2``, ``q2 = r (e_2 - a0^2)/c^2``,
+    ``q3 = r (e_1 - a1^2 + 2 a0)/c^2``. A diagonal ``Q >= 0`` exists only if
+    ``q2 >= 0`` and ``q3 >= 0`` (Yu and Hwang, 2004); the values are returned
+    as computed, possibly negative.
+
+    Returns
+    -------
+    q : np.ndarray, shape (3,)
+    """
+    den = np.asarray(den, dtype=float)
+    a1, a0 = den[1] / den[0], den[2] / den[0]
+    c = c / den[0]
+    al2 = np.asarray(poles, dtype=complex) ** 2
+    if al2.size != 3:
+        raise ValueError("three poles are required.")
+    e1 = al2.sum()
+    e2 = al2[0] * al2[1] + al2[0] * al2[2] + al2[1] * al2[2]
+    e3 = np.prod(al2)
+    return np.real(np.array([r * e3, r * (e2 - a0**2), r * (e1 - a1**2 + 2.0 * a0)])) / c**2
+
+
+def _care_hamiltonian(a_m: np.ndarray, b_m: np.ndarray, q_m: np.ndarray, r: float) -> np.ndarray:
+    n = a_m.shape[0]
+    h = np.block([[a_m, -b_m @ b_m.T / r], [-q_m, -a_m.T]])
+    lam, v = np.linalg.eig(h)
+    v_s = v[:, lam.real < 0]
+    if v_s.shape[1] != n:
+        raise ValueError("the Hamiltonian has eigenvalues on the imaginary axis (no stabilizing solution).")
+    p = np.real(v_s[n:] @ np.linalg.inv(v_s[:n]))
+    return 0.5 * (p + p.T)
+
+
+def lqr_pid(c: float, den: np.ndarray, q: np.ndarray, r: float = 1.0) -> tuple[float, float, float]:
+    """LQR-optimal PID for ``c/(s^2 + a1 s + a0)`` (error-state formulation).
+
+    Solves ``A'P + PA - P B B' P / r + Q = 0`` from the stable invariant subspace
+    of the Hamiltonian and returns ``[ki, kp, kd] = -B'P/r``.
+
+    Parameters
+    ----------
+    c : float
+    den : np.ndarray, shape (3,)
+        ``[1, a1, a0]``.
+    q : np.ndarray, shape (3,) or (3, 3)
+        Diagonal weights or the full positive semidefinite matrix.
+    r : float, default 1
+        Weight of ``(du/dt)^2``, ``r > 0``.
+
+    Returns
+    -------
+    kp, ki, kd : float
+    """
+    if r <= 0.0:
+        raise ValueError("r must be positive.")
+    a_m, b_m = _error_model(c, den)
+    q = np.asarray(q, dtype=float)
+    q_m = np.diag(q) if q.ndim == 1 else q
+    if q_m.shape != (3, 3) or np.min(np.linalg.eigvalsh(0.5 * (q_m + q_m.T))) < -1e-12 * max(1.0, np.abs(q_m).max()):
+        raise ValueError("Q must be a positive semidefinite 3x3 matrix (or 3 nonnegative weights).")
+    k = (b_m.T @ _care_hamiltonian(a_m, b_m, q_m, r) / r).ravel()
+    return float(-k[1]), float(-k[0]), float(-k[2])
+
+
+def simulate_velocity_ipd(
+    a: np.ndarray,
+    b: np.ndarray,
+    kp: float,
+    ki: float,
+    kd: float,
+    ts: float,
+    r: np.ndarray,
+    d: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Digital I-PD: ``du(k) = ki ts e(k) - kp dy(k) - kd/ts d2y(k)`` on ``A y = B [u + d](k-1)``.
+
+    Returns
+    -------
+    y, u : np.ndarray, shape (N,)
+    """
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    r = np.asarray(r, dtype=float)
+    n = r.size
+    d = np.zeros(n) if d is None else np.asarray(d, dtype=float)
+    y, u = np.zeros(n), np.zeros(n)
+    for k in range(n):
+        acc = 0.0
+        for i in range(1, a.size):
+            if k - i >= 0:
+                acc -= a[i] * y[k - i]
+        for i in range(b.size):
+            if k - 1 - i >= 0:
+                acc += b[i] * (u[k - 1 - i] + d[k - 1 - i])
+        y[k] = acc
+        y1 = y[k - 1] if k >= 1 else 0.0
+        y2 = y[k - 2] if k >= 2 else 0.0
+        du = ki * ts * (r[k] - y[k]) - kp * (y[k] - y1) - kd / ts * (y[k] - 2.0 * y1 + y2)
+        u[k] = (u[k - 1] if k > 0 else 0.0) + du
     return y, u

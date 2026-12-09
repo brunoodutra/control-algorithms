@@ -286,3 +286,75 @@ def test_dahlin_validation() -> None:
         pid.dahlin_controller(a, b, nk, ts, 0.5, variant="other")
     with pytest.raises(ValueError):
         pid.dahlin_controller(a, np.r_[0.0, b], 1, ts, 0.5)      # delay given as leading zeros
+
+
+# ---------------------------------------------------------------------------
+# LQR-optimal PID (pid/lqr_optimal_pid.ipynb)
+# ---------------------------------------------------------------------------
+DEN_U = np.array([1.0, 1.2, 4.0])                     # 4 / (s^2 + 1.2 s + 4)
+POLES_U = np.array([-2.4 + 1.8j, -2.4 - 1.8j, -6.0])
+
+
+def _error_ab() -> tuple[np.ndarray, np.ndarray]:
+    return (np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, -4.0, -1.2]]), np.array([[0.0], [0.0], [-4.0]]))
+
+
+def test_pid_from_poles_places_the_poles() -> None:
+    kp, ki, kd = pid.pid_from_poles(4.0, DEN_U, POLES_U)
+    cl = np.roots([1.0, 1.2 + 4.0 * kd, 4.0 + 4.0 * kp, 4.0 * ki])
+    np.testing.assert_allclose(np.sort_complex(cl), np.sort_complex(POLES_U), atol=1e-10)
+    # scaling of the plant description does not matter
+    np.testing.assert_allclose(pid.pid_from_poles(8.0, 2 * DEN_U, POLES_U), (kp, ki, kd), atol=1e-12)
+
+
+@pytest.mark.parametrize("r", [10.0, 1.0, 0.01])
+def test_lqr_pid_with_chang_letov_weights_returns_pole_placement(r: float) -> None:
+    from scipy.linalg import solve_continuous_are
+
+    q = pid.lqr_pid_weights(4.0, DEN_U, POLES_U, r)
+    assert q[1] >= 0 and q[2] >= 0
+    np.testing.assert_allclose(pid.lqr_pid(4.0, DEN_U, q, r), pid.pid_from_poles(4.0, DEN_U, POLES_U), rtol=1e-9)
+    a_m, b_m = _error_ab()
+    k_ref = (b_m.T @ solve_continuous_are(a_m, b_m, np.diag(q), np.array([[r]])) / r).ravel()
+    np.testing.assert_allclose(pid.lqr_pid(4.0, DEN_U, q, r), (-k_ref[1], -k_ref[0], -k_ref[2]), rtol=1e-9)
+
+
+def test_lqr_pid_return_difference_and_phase_margin() -> None:
+    q = pid.lqr_pid_weights(4.0, DEN_U, POLES_U)
+    for r in (10.0, 1.0, 0.1, 0.01):
+        kp, ki, kd = pid.lqr_pid(4.0, DEN_U, q, r)
+        s = 1j * np.logspace(-4, 4, 20001)
+        loop = (kp + ki / s + kd * s) * 4.0 / (s**2 + 1.2 * s + 4.0)
+        assert np.abs(1 + loop).min() >= 1 - 1e-9
+        assert 180 + np.degrees(np.angle(loop[np.argmin(np.abs(np.abs(loop) - 1))])) >= 60.0
+
+
+def test_pole_cancellation_pid_needs_a_cross_weight() -> None:
+    plant_poles = np.roots(DEN_U)
+    poles = np.r_[plant_poles, -5.0]
+    q = pid.lqr_pid_weights(4.0, DEN_U, poles)
+    assert q[1] < 0                                        # no diagonal Q (plant zeta < 0.707)
+    q_m = np.array([[q[0], 0.0, -q[1] / 2], [0.0, 0.0, 0.0], [-q[1] / 2, 0.0, q[2]]])
+    np.testing.assert_allclose(pid.lqr_pid(4.0, DEN_U, q_m), pid.pid_from_poles(4.0, DEN_U, poles), atol=1e-10)
+    with pytest.raises(ValueError):
+        pid.lqr_pid(4.0, DEN_U, q)                         # negative diagonal weight
+
+
+def test_simulate_velocity_ipd_matches_pid_for_load_and_targets_reference() -> None:
+    p = underdamped_second_order_plant().discretize(0.01)
+    kp, ki, kd = pid.pid_from_poles(4.0, DEN_U, POLES_U)
+    d = step_sequence(600, [(100, 0.5)])
+    y_ipd, _ = pid.simulate_velocity_ipd(p.a, p.b, kp, ki, kd, 0.01, np.zeros(600), d=d)
+    y_pid, _ = pid.simulate_velocity_pid(p.a, p.b, pid.parallel_to_velocity(kp, ki, kd, 0.01), np.zeros(600), d=d)
+    np.testing.assert_allclose(y_ipd, y_pid, atol=1e-12)
+    y, u = pid.simulate_velocity_ipd(p.a, p.b, kp, ki, kd, 0.01, np.ones(800))
+    assert abs(y[-1] - 1.0) < 1e-3 and abs(u[0] - ki * 0.01) < 1e-15
+
+
+def test_lqr_pid_validation() -> None:
+    with pytest.raises(ValueError):
+        pid.lqr_pid(4.0, [1.0, 1.2], [1.0, 1.0, 1.0])
+    with pytest.raises(ValueError):
+        pid.lqr_pid(4.0, DEN_U, [1.0, 1.0, 1.0], r=0.0)
+    with pytest.raises(ValueError):
+        pid.lqr_pid_weights(4.0, DEN_U, [-1.0, -2.0])
