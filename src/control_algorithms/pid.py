@@ -8,6 +8,10 @@ Notebook ``pid/imc_pid.ipynb``: IMC (internal model control) PID for a
 second-order-plus-dead-time model, ``e^{-theta s} ~ 1 - theta s``, mapped to the
 same velocity form.
 
+Notebook ``pid/dahlin_controller.ipynb``: Dahlin's direct-synthesis controller
+for ``A y(k) = B u(k - nk)`` (first-order closed loop with the plant delay) and
+two ringing-free variants, as polynomial controllers ``D_c u(k) = N_c e(k)``.
+
 Conventions: polynomials are coefficient arrays in powers of ``q^-1``
 (``a = [1, a_1, ..., a_na]``, ``b = [b_0, ..., b_nb]`` acting on ``u(k-1)``), and
 the controller is ``C(z) = S(z^-1) / (1 - z^-1)`` with
@@ -29,6 +33,8 @@ __all__ = [
     "sensitivity_peaks",
     "stability_margins",
     "simulate_velocity_pid",
+    "dahlin_controller",
+    "simulate_polynomial_controller",
 ]
 
 
@@ -285,4 +291,126 @@ def simulate_velocity_pid(
         err[k] = r[k] - y[k]
         du = sum(s[i] * err[k - i] for i in range(s.size) if k - i >= 0)
         u[k] = (u[k - 1] if k > 0 else 0.0) + du
+    return y, u
+
+
+def _poly_add(p: np.ndarray, q: np.ndarray) -> np.ndarray:
+    n = max(p.size, q.size)
+    return np.pad(p, (0, n - p.size)) + np.pad(q, (0, n - q.size))
+
+
+def dahlin_controller(
+    a: np.ndarray,
+    b: np.ndarray,
+    nk: int,
+    ts: float,
+    tau_cl: float,
+    variant: str = "exact",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Dahlin's controller ``C = T_d / (G (1 - T_d))`` and two ringing-free variants.
+
+    Plant ``A(q^-1) y(k) = B(q^-1) u(k - nk)``; target
+    ``T_d = (1 - z_d) z^-nk / (1 - z_d z^-1)``, ``z_d = exp(-ts / tau_cl)``.
+    With ``M = 1 + (1 - z_d)(q^-1 + ... + q^-(nk-1))``:
+
+    - ``"exact"``: ``N_c = (1 - z_d) A``, ``D_c = (1 - q^-1) B M`` (closed loop exactly
+      ``T_d``; controller poles at the plant zeros: ringing near ``-1``, unstable outside);
+    - ``"static_b"``: ``B`` replaced by ``B(1)``, ``D_c = B(1) (1 - q^-1) M``
+      (for ``nk = 1`` the pole-cancellation PID);
+    - ``"keep_zeros"``: target ``T_d B / B(1)``,
+      ``D_c = B(1)(1 - z_d q^-1) - (1 - z_d) q^-nk B``.
+
+    Parameters
+    ----------
+    a : np.ndarray, shape (na + 1,)
+        Monic plant denominator.
+    b : np.ndarray, shape (nb + 1,)
+        Plant numerator acting on ``u(k - nk)``; ``B(1) != 0``.
+    nk : int
+        Delay in samples, ``nk >= 1`` (includes the sample of the ZOH).
+    ts, tau_cl : float
+        Sampling period and closed-loop time constant (``tau_cl > 0``).
+    variant : {"exact", "static_b", "keep_zeros"}
+
+    Returns
+    -------
+    num, den : np.ndarray
+        ``N_c`` and ``D_c`` in powers of ``q^-1``, for ``D_c u(k) = N_c e(k)``.
+    """
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    if nk < 1:
+        raise ValueError("nk must be >= 1.")
+    if tau_cl <= 0.0:
+        raise ValueError("tau_cl must be positive.")
+    b_sum = float(np.sum(b))
+    if b_sum == 0.0:
+        raise ValueError("B(1) = 0: the plant numerator has no static gain.")
+    z_d = np.exp(-ts / tau_cl)
+    num = (1.0 - z_d) * a
+    m = np.r_[1.0, (1.0 - z_d) * np.ones(nk - 1)]
+    delta_m = np.convolve([1.0, -1.0], m)
+    if variant == "exact":
+        den = np.convolve(delta_m, b)
+    elif variant == "static_b":
+        den = b_sum * delta_m
+    elif variant == "keep_zeros":
+        den = _poly_add(b_sum * np.array([1.0, -z_d]), -(1.0 - z_d) * np.r_[np.zeros(nk), b])
+    else:
+        raise ValueError('variant must be "exact", "static_b" or "keep_zeros".')
+    return num, den
+
+
+def simulate_polynomial_controller(
+    a: np.ndarray,
+    b: np.ndarray,
+    nk: int,
+    num: np.ndarray,
+    den: np.ndarray,
+    r: np.ndarray,
+    d: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closed loop of ``A y(k) = B [u + d](k - nk)`` and ``D_c u(k) = N_c (r - y)(k)``.
+
+    Parameters
+    ----------
+    a, b : np.ndarray
+        Plant polynomials in ``q^-1`` (``a`` monic).
+    nk : int
+        Plant delay in samples (``nk >= 1``).
+    num, den : np.ndarray
+        Controller ``N_c`` and ``D_c`` in ``q^-1`` (``den[0] != 0``).
+    r : np.ndarray, shape (N,)
+        Reference.
+    d : np.ndarray, shape (N,), optional
+        Load disturbance at the plant input.
+
+    Returns
+    -------
+    y, u : np.ndarray, shape (N,)
+    """
+    a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    num, den = np.asarray(num, dtype=float), np.asarray(den, dtype=float)
+    r = np.asarray(r, dtype=float)
+    n = r.size
+    d = np.zeros(n) if d is None else np.asarray(d, dtype=float)
+    y, u, e = np.zeros(n), np.zeros(n), np.zeros(n)
+    for k in range(n):
+        acc = 0.0
+        for i in range(1, a.size):
+            if k - i >= 0:
+                acc -= a[i] * y[k - i]
+        for i in range(b.size):
+            if k - nk - i >= 0:
+                acc += b[i] * (u[k - nk - i] + d[k - nk - i])
+        y[k] = acc
+        e[k] = r[k] - y[k]
+        acc = 0.0
+        for i in range(num.size):
+            if k - i >= 0:
+                acc += num[i] * e[k - i]
+        for i in range(1, den.size):
+            if k - i >= 0:
+                acc -= den[i] * u[k - i]
+        u[k] = acc / den[0]
     return y, u

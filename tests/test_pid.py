@@ -193,3 +193,94 @@ def test_imc_pid_validation() -> None:
         pid.imc_pid(0.0, den, theta, 1.0)
     with pytest.raises(ValueError):
         pid.imc_pid(k, [1.0, 2.0, 3.0, 1.0], theta, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Dahlin's controller (pid/dahlin_controller.ipynb)
+# ---------------------------------------------------------------------------
+def _delayed() -> tuple[np.ndarray, np.ndarray, int, float]:
+    from control_algorithms.plants import ContinuousTransferFunction
+
+    base = underdamped_second_order_plant()
+    p = ContinuousTransferFunction(base.num, base.den, delay=0.2).discretize(0.05)
+    return np.asarray(p.a), np.asarray(p.b), p.nk, p.ts
+
+
+def _first_order_target(r: np.ndarray, nk: int, z_d: float, b: np.ndarray | None = None) -> np.ndarray:
+    shape = np.array([1.0]) if b is None else b / b.sum()
+    y = np.zeros(r.size)
+    for k in range(1, r.size):
+        y[k] = z_d * y[k - 1] + (1 - z_d) * sum(shape[i] * r[k - nk - i] for i in range(shape.size) if k - nk - i >= 0)
+    return y
+
+
+@pytest.mark.parametrize("tau", [0.2, 0.689, 2.0])
+def test_dahlin_exact_and_keep_zeros_closed_loops(tau: float) -> None:
+    a, b, nk, ts = _delayed()
+    z_d = np.exp(-ts / tau)
+    r = step_sequence(300, [(5, 1.0), (150, -0.5)])
+    num, den = pid.dahlin_controller(a, b, nk, ts, tau)
+    y, _ = pid.simulate_polynomial_controller(a, b, nk, num, den, r)
+    np.testing.assert_allclose(y, _first_order_target(r, nk, z_d), atol=1e-10)
+    num, den = pid.dahlin_controller(a, b, nk, ts, tau, variant="keep_zeros")
+    y, _ = pid.simulate_polynomial_controller(a, b, nk, num, den, r)
+    np.testing.assert_allclose(y, _first_order_target(r, nk, z_d, b), atol=1e-10)
+
+
+def test_dahlin_characteristic_polynomial_and_ringing_ratio() -> None:
+    a, b, nk, ts = _delayed()
+    tau = 0.689
+    z_d = np.exp(-ts / tau)
+    num, den = pid.dahlin_controller(a, b, nk, ts, tau)
+    cp = pid._poly_add(np.convolve(a, den), np.convolve(np.r_[np.zeros(nk), b], num))
+    np.testing.assert_allclose(np.trim_zeros(cp, "b"), np.convolve(np.convolve(a, b), [1.0, -z_d]), atol=1e-15)
+    _, u = pid.simulate_polynomial_controller(a, b, nk, num, den, np.ones(800))
+    dev = u - a.sum() / b.sum()
+    np.testing.assert_allclose(dev[501:700] / dev[500:699], -b[1] / b[0], atol=1e-6)
+
+
+@pytest.mark.parametrize("variant", ["exact", "static_b", "keep_zeros"])
+def test_dahlin_against_python_control(variant: str) -> None:
+    a, b, nk, ts = _delayed()
+    num, den = pid.dahlin_controller(a, b, nk, ts, 0.5, variant=variant)
+
+    def tf_q(n: np.ndarray, d: np.ndarray, delay: int = 0) -> ct.TransferFunction:
+        n = np.r_[np.zeros(delay), n]
+        m = max(n.size, d.size)
+        return ct.tf(np.pad(n, (0, m - n.size)), np.pad(d, (0, m - d.size)), ts)
+
+    r = step_sequence(200, [(5, 1.0)])
+    t_cl = ct.feedback(tf_q(num, den) * tf_q(b, a, nk), 1)
+    y_ct = ct.forced_response(t_cl, T=np.arange(200) * ts, U=r).outputs
+    y, _ = pid.simulate_polynomial_controller(a, b, nk, num, den, r)
+    assert np.max(np.abs(y - y_ct)) < 1e-8
+
+
+def test_dahlin_static_b_with_unit_delay_is_pole_cancellation_pid() -> None:
+    a, b, ts = _stable()
+    num, den = pid.dahlin_controller(a, b, 1, ts, 0.689, variant="static_b")
+    np.testing.assert_allclose(den / den[0], [1.0, -1.0], atol=1e-15)
+    np.testing.assert_allclose(num / den[0], pid.pole_cancellation_pid(a, b, ts, 0.689), atol=1e-12)
+
+
+def test_dahlin_unstable_zero() -> None:
+    a, b, ts = _servo()
+    _, den = pid.dahlin_controller(a, b, 1, ts, 0.4)
+    assert np.max(np.abs(np.roots(den))) > 2.0
+    for variant in ("static_b", "keep_zeros"):
+        num, den = pid.dahlin_controller(a, b, 1, ts, 0.4, variant=variant)
+        assert np.max(np.abs(np.roots(np.trim_zeros(den, "b")))) <= 1.0 + 1e-12
+        y, _ = pid.simulate_polynomial_controller(a, b, 1, num, den, np.ones(400))
+        assert abs(y[-1] - 1.0) < 1e-3
+
+
+def test_dahlin_validation() -> None:
+    a, b, nk, ts = _delayed()
+    with pytest.raises(ValueError):
+        pid.dahlin_controller(a, b, 0, ts, 0.5)
+    with pytest.raises(ValueError):
+        pid.dahlin_controller(a, b, nk, ts, 0.0)
+    with pytest.raises(ValueError):
+        pid.dahlin_controller(a, [1.0, -1.0], nk, ts, 0.5)
+    with pytest.raises(ValueError):
+        pid.dahlin_controller(a, b, nk, ts, 0.5, variant="other")
