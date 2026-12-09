@@ -68,13 +68,36 @@ src/control_algorithms/
     plotting.py
     diagrams.py           # block-diagram / flowchart primitives for didactic figures
   identification.py       # created only after the corresponding notebook passes verification
+  embedded.py             # RST controller with saturation/anti-windup/quantization, C code generation
 examples/
   identification_arx.py   # short scripts calling the graduated library functions
+projects/
+  rc_circuit/             # application project: data/ + one notebook from logs to embedded controller
 tests/
   test_identification.py  # pytest suite checking library functions
 ```
 
 Every directory under `notebooks/` contains one notebook per technique. A family with multiple methods (e.g., pole-cancellation PID, IMC PID, Dahlin, optimal LQR-PID) gets one notebook per method inside the same folder.
+
+### Application projects (`projects/`)
+
+A project applies the library to one specific plant, usually with real data and a paper as context, and ends with a controller ready for an embedded loop. It does not derive methods. It calls the graduated functions and classes, compares alternatives, and states why one is chosen. Rules:
+
+- One folder per plant: `projects/<plant>/`. It holds the notebook and a `data/` folder, and nothing else. `data/` holds the plain-text logs plus a `README.md` that describes the columns, units, sampling and known defects.
+- Sections:
+  1. Application and Requirements: numbers, not adjectives, plus a pipeline figure.
+  2. Data: sampling, resolution, noise, ranges, usable segments.
+  3. Identification: several estimators, cross-validation, the model set.
+  4. Controller Design.
+  5. Comparison on the Model Set, with the actuator and sensor limits in the loop.
+  6. Embedded Implementation with `control_algorithms.embedded`: RST form, saturation, anti-windup, quantization, generated C.
+  7. Results and Next Steps.
+  8. References.
+- Test every explanation of a surprising result on simulated data with a known truth before writing it.
+- Choose the final controller by an explicit rule over the whole model set, never on the design model alone.
+- Show generated C as notebook output. Do not commit it as `.c`, `.h` or `.ino`. The notebook states whether the code was compiled and run.
+- The execution gate applies (`pytest --nbmake projects/`).
+- This repository is public. Logged data needs the owner's approval before it is committed.
 
 ### Mapping from `alogirtimos_BRUNO`
 
