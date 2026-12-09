@@ -13,7 +13,7 @@ Original coursework scripts live outside this repository (read-only reference):
 
 `b:\users\bdutra\Documents\MEGA downloads\bruno\disciplinas\alogirtimos_BRUNO`
 
-Do **not** copy `.m` files into this repository. Everything committed here is Python (`.ipynb`, `.py`, `pyproject.toml`, Markdown). Read the `.m` scripts from the source folder above only to inspect the original formulation, plant parameters, tuning rules, and simulation scenarios.
+Do **not** copy `.m` files into this repository. Everything committed here is Python (`.ipynb`, `.py`, `pyproject.toml`, Markdown), plus plain-text data logs in `projects/*/data/` approved by the owner. Read the `.m` scripts from the source folder above only to inspect the original formulation, plant parameters, tuning rules, and simulation scenarios.
 
 The source is private working material, **never cited** in committed content: no `.m` file names, source folder names, script variable names, "the script/original" wording, MATLAB parity tables or coursework-origin notes in notebooks, docstrings, comments, tests, examples or docs. Present every method on its own terms, citing textbooks and papers. When the source deviates from the literature (non-standard constants, sample-picking shortcuts, bugs), implement the textbook version as the default; a deviation may survive only as an option justified on technical grounds.
 
