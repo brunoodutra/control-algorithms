@@ -4,6 +4,10 @@ Notebook ``pid/pole_cancellation_pid.ipynb``: PID whose numerator cancels the
 poles of a discrete model ``A(q^-1) y(k) = B(q^-1) u(k-1)`` and imposes a
 closed-loop time constant (Dahlin's controller with ``B`` replaced by ``B(1)``).
 
+Notebook ``pid/imc_pid.ipynb``: IMC (internal model control) PID for a
+second-order-plus-dead-time model, ``e^{-theta s} ~ 1 - theta s``, mapped to the
+same velocity form.
+
 Conventions: polynomials are coefficient arrays in powers of ``q^-1``
 (``a = [1, a_1, ..., a_na]``, ``b = [b_0, ..., b_nb]`` acting on ``u(k-1)``), and
 the controller is ``C(z) = S(z^-1) / (1 - z^-1)`` with
@@ -18,6 +22,8 @@ __all__ = [
     "pole_cancellation_pid",
     "velocity_to_parallel",
     "parallel_to_velocity",
+    "imc_pid",
+    "ideal_to_velocity",
     "closed_loop_polynomial",
     "loop_frequency_response",
     "sensitivity_peaks",
@@ -75,6 +81,64 @@ def parallel_to_velocity(kp: float, ki: float, kd: float, ts: float) -> np.ndarr
     s : np.ndarray, shape (3,)
     """
     return np.array([kp + ki * ts + kd / ts, -kp - 2.0 * kd / ts, kd / ts])
+
+
+def imc_pid(gain: float, den: np.ndarray, theta: float, tau_c: float) -> tuple[float, float, float]:
+    """IMC PID (ideal form) for ``G(s) = K e^{-theta s} / (d_2 s^2 + d_1 s + d_0)``.
+
+    With the filter ``f = 1/(tau_c s + 1)`` and ``e^{-theta s} ~ 1 - theta s``,
+    ``C = q / (1 - G q) = D(s) / (K (tau_c + theta) s)`` with ``D`` normalized to
+    ``D(0) = 1``, i.e. ``K_c (1 + 1/(T_i s) + T_d s)`` with
+
+    ``T_i = d_1/d_0``, ``T_d = d_2/d_1``, ``K_c = T_i / (K (tau_c + theta))``.
+
+    Overdamped ``(tau_1 s+1)(tau_2 s+1)``: ``T_i = tau_1 + tau_2``,
+    ``T_d = tau_1 tau_2/(tau_1 + tau_2)``; underdamped ``tau^2 s^2 + 2 zeta tau s + 1``:
+    ``T_i = 2 zeta tau``, ``T_d = tau/(2 zeta)``; first order ``tau s + 1``: PI, ``T_d = 0``.
+
+    Parameters
+    ----------
+    gain : float
+        Model gain ``K`` (numerator constant; the static gain is ``K/d_0``).
+    den : np.ndarray, shape (2,) or (3,)
+        Model denominator in descending powers of ``s``; ``d_0 != 0`` (no integrator).
+    theta : float
+        Dead time, ``theta >= 0``.
+    tau_c : float
+        Closed-loop time constant, ``tau_c > 0``.
+
+    Returns
+    -------
+    kc, ti, td : float
+        Ideal-form gain, integral time and derivative time.
+    """
+    den = np.asarray(den, dtype=float)
+    if den.size not in (2, 3):
+        raise ValueError("den must be first or second order.")
+    if den[-1] == 0.0:
+        raise ValueError("den(0) = 0: integrating models are not covered by this rule.")
+    if theta < 0.0 or tau_c <= 0.0:
+        raise ValueError("theta must be >= 0 and tau_c > 0.")
+    if gain == 0.0:
+        raise ValueError("gain must be nonzero.")
+    d = np.r_[np.zeros(3 - den.size), den] / den[-1]
+    k_static = gain / den[-1]
+    ti = d[1]
+    if ti <= 0.0:
+        raise ValueError("the model denominator must be stable (d_1/d_0 > 0).")
+    return float(ti / (k_static * (tau_c + theta))), float(ti), float(d[0] / ti)
+
+
+def ideal_to_velocity(kc: float, ti: float, td: float, ts: float) -> np.ndarray:
+    """``[s_0, s_1, s_2]`` of ``K_c (1 + 1/(T_i s) + T_d s)`` (backward difference).
+
+    ``s_0 = K_c (1 + T_s/T_i + T_d/T_s)``, ``s_1 = -K_c (1 + 2 T_d/T_s)``, ``s_2 = K_c T_d/T_s``.
+
+    Returns
+    -------
+    s : np.ndarray, shape (3,)
+    """
+    return parallel_to_velocity(kc, kc / ti, kc * td, ts)
 
 
 def closed_loop_polynomial(a: np.ndarray, b: np.ndarray, s: np.ndarray) -> np.ndarray:

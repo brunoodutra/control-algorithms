@@ -1,4 +1,4 @@
-"""Tests for control_algorithms.pid (replicating Section 6 of pid/pole_cancellation_pid.ipynb)."""
+"""Tests for control_algorithms.pid (Section 6 of pid/pole_cancellation_pid.ipynb and pid/imc_pid.ipynb)."""
 
 from __future__ import annotations
 
@@ -108,3 +108,86 @@ def test_input_validation() -> None:
         pid.pole_cancellation_pid([1.0, -0.5], [1.0, -1.0], 1.0, 1.0)
     with pytest.raises(ValueError):
         pid.pole_cancellation_pid([1.0, -0.5], [1.0], 1.0, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# IMC-PID (pid/imc_pid.ipynb)
+# ---------------------------------------------------------------------------
+SOPDT = (0.8333, np.array([0.36066, 1.32678, 1.0]), 0.12745)   # K, D(s), theta of the Section 4 fit
+
+
+@pytest.mark.parametrize("tau_c", [0.06, 0.12745, 0.76, 3.0])
+def test_imc_pid_is_q_over_one_minus_gq(tau_c: float) -> None:
+    k, den, theta = SOPDT
+    kc, ti, td = pid.imc_pid(k, den, theta, tau_c)
+    jw = 1j * np.logspace(-3, 3, 300)
+    g_taylor = k * (1 - theta * jw) / np.polyval(den, jw)
+    q = np.polyval(den, jw) / (k * (tau_c * jw + 1))
+    c_pid = kc * (1 + 1 / (ti * jw) + td * jw)
+    assert np.max(np.abs(q / (1 - g_taylor * q) - c_pid) / np.abs(c_pid)) < 1e-9
+    np.testing.assert_allclose(np.array([kc * td, kc, kc / ti]) * k * (tau_c + theta), den, atol=TOL)
+
+
+def test_imc_pid_textbook_rows() -> None:
+    tau1, tau2, k, theta, tau_c = 2.0, 0.5, 1.5, 0.3, 0.6
+    kc, ti, td = pid.imc_pid(k, np.polymul([tau1, 1], [tau2, 1]), theta, tau_c)
+    np.testing.assert_allclose([kc, ti, td], [(tau1 + tau2) / (k * (tau_c + theta)), tau1 + tau2, tau1 * tau2 / (tau1 + tau2)])
+    tau, zeta = 0.5, 0.3
+    kc, ti, td = pid.imc_pid(k, [tau**2, 2 * zeta * tau, 1.0], theta, tau_c)
+    np.testing.assert_allclose([kc, ti, td], [2 * zeta * tau / (k * (tau_c + theta)), 2 * zeta * tau, tau / (2 * zeta)])
+    kc, ti, td = pid.imc_pid(k, [tau1, 1.0], theta, tau_c)                    # first order -> PI
+    np.testing.assert_allclose([kc, ti, td], [tau1 / (k * (tau_c + theta)), tau1, 0.0])
+    # scaling of numerator and denominator does not matter (static gain k)
+    np.testing.assert_allclose(pid.imc_pid(4 * k, [4.0, 1.2, 4.0], theta, tau_c),
+                               pid.imc_pid(k, [1.0, 0.3, 1.0], theta, tau_c))
+
+
+def test_imc_pid_without_delay_gives_first_order_closed_loop() -> None:
+    k, den, _ = SOPDT
+    tau_c = 0.5
+    kc, ti, td = pid.imc_pid(k, den, 0.0, tau_c)
+    t_cl = ct.feedback(ct.tf([kc * td, kc, kc / ti], [1, 0]) * ct.tf([k], den), 1)
+    jw = 1j * np.logspace(-3, 3, 200)
+    assert np.max(np.abs(t_cl(jw) - 1 / (tau_c * jw + 1))) < 1e-9
+
+
+@pytest.mark.parametrize("ratio", [0.5, 1.0, 2.0])
+def test_imc_pid_digital_margins_approach_closed_form(ratio: float) -> None:
+    from control_algorithms.plants import ContinuousTransferFunction
+
+    k, den, theta = SOPDT
+    tau_c = ratio * theta
+    gm_9 = np.pi * (tau_c + theta) / (2 * theta)
+    pm_9 = 90 - np.degrees(theta / (tau_c + theta))
+    errors = []
+    for ts in (0.02, 0.002):
+        m = ContinuousTransferFunction([k], den, theta).discretize(ts)
+        b = np.r_[np.zeros(m.nk - 1), m.b]
+        s = pid.ideal_to_velocity(*pid.imc_pid(k, den, theta, tau_c), ts)
+        gm, pm = pid.stability_margins(m.a, b, s, ts, n_grid=100000)
+        errors.append((abs(gm - gm_9) / gm_9, abs(pm - pm_9) / pm_9))
+    assert errors[1][0] < errors[0][0] and errors[1][1] < errors[0][1]
+    assert errors[1][0] < 0.05 and errors[1][1] < 0.05
+
+
+def test_ideal_to_velocity_matches_parallel_map() -> None:
+    kc, ti, td, ts = 1.7931, 1.3268, 0.2718, 0.02
+    s = pid.ideal_to_velocity(kc, ti, td, ts)
+    np.testing.assert_allclose(s, [kc * (1 + ts / ti + td / ts), -kc * (1 + 2 * td / ts), kc * td / ts])
+    np.testing.assert_allclose(pid.velocity_to_parallel(s, ts), (kc, kc / ti, kc * td))
+
+
+def test_imc_pid_validation() -> None:
+    k, den, theta = SOPDT
+    with pytest.raises(ValueError):
+        pid.imc_pid(k, [1.0, 1.0, 0.0], theta, 1.0)          # integrating
+    with pytest.raises(ValueError):
+        pid.imc_pid(k, [1.0, -1.0, 1.0], theta, 1.0)         # unstable
+    with pytest.raises(ValueError):
+        pid.imc_pid(k, den, theta, 0.0)
+    with pytest.raises(ValueError):
+        pid.imc_pid(k, den, -0.1, 1.0)
+    with pytest.raises(ValueError):
+        pid.imc_pid(0.0, den, theta, 1.0)
+    with pytest.raises(ValueError):
+        pid.imc_pid(k, [1.0, 2.0, 3.0, 1.0], theta, 1.0)
