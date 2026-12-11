@@ -73,6 +73,7 @@ examples/
   identification_arx.py   # short scripts calling the graduated library functions
 projects/
   rc_circuit/             # application project: data/ + one notebook from logs to embedded controller
+  propofol_anesthesia/    # application project: published model set + nonlinear patients, robust PID, infusion pump
 tests/
   test_identification.py  # pytest suite checking library functions
 ```
