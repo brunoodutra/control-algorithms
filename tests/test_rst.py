@@ -169,3 +169,90 @@ def test_input_validation() -> None:
         rst.rst_pole_placement(a, np.r_[0.0, b], nk, pc, po)
     with pytest.raises(ValueError, match="monic"):
         rst.rst_pole_placement(a, b, nk, 2 * pc, po)
+
+
+# ---------------------------------------------------------------------------
+# rst/rst_static_gain_ipd.ipynb
+# ---------------------------------------------------------------------------
+LAB_A = np.array([1.0, -1.597, 0.5977])
+LAB_B = np.array([0.003156, 0.01384])
+
+
+def _static_cases() -> list[tuple[str, np.ndarray, np.ndarray, float, np.ndarray]]:
+    a, b, _, ts = _underdamped()
+    return [
+        ("underdamped", a, b, ts, _pair(0.8, 3.0, ts)),
+        ("lab_zeta_1", LAB_A, LAB_B, 0.01, _double(10.0, 0.01)),
+        ("lab_zeta_07", LAB_A, LAB_B, 0.01, _pair(0.7, 10.0, 0.01)),
+    ]
+
+
+@pytest.mark.parametrize("case", _static_cases(), ids=lambda c: c[0])
+@pytest.mark.parametrize("priority", ["r", "s"])
+def test_static_gain_design_equation(case, priority: str) -> None:
+    _, a, b, _, hc = case
+    r_poly, s_poly, t_poly = rst.rst_static_gain(a, b, 1, hc, priority=priority)
+    lhs = _poly_add(np.convolve(a, r_poly), np.convolve([0.0, b.sum()], s_poly))
+    assert np.max(np.abs(_poly_add(lhs, -np.convolve(hc, a)))) < 1e-12
+    assert np.max(np.abs(t_poly - hc.sum() / b.sum() * a)) < 1e-12
+    if priority == "r":  # closed form (4): r1 = -hc2, S = Hc(1)/B(1) A
+        assert np.max(np.abs(r_poly - np.convolve([1.0, -1.0], [1.0, -hc[2]]))) < 1e-12
+        assert np.max(np.abs(s_poly - t_poly)) < 1e-12
+    else:  # closed form (6)
+        assert np.max(np.abs(r_poly - np.array([1.0, -1.0]))) < 1e-12
+        expected = np.convolve([(1 + hc[1]) / b.sum(), hc[2] / b.sum()], a)
+        assert np.max(np.abs(s_poly - expected)) < 1e-10
+
+
+@pytest.mark.parametrize("case", _static_cases(), ids=lambda c: c[0])
+def test_static_gain_real_loop_keeps_plant_poles(case) -> None:
+    _, a, b, _, hc = case
+    r_poly, s_poly, _ = rst.rst_static_gain(a, b, 1, hc)
+    p_real = _poly_add(np.convolve(a, r_poly), np.convolve(np.r_[0.0, b], s_poly))
+    s_bar = hc.sum() / b.sum()
+    f = _poly_add(hc, s_bar * np.convolve([0.0, 1.0], _poly_add(b, np.array([-b.sum()]))))
+    assert np.max(np.abs(_poly_add(p_real, -np.convolve(a, f)))) < 1e-12
+
+
+def test_static_gain_ipd_reference_contains_plant_poles() -> None:
+    a, b, _, ts = _underdamped()
+    hc = _pair(0.8, 3.0, ts)
+    r_poly, s_poly, _ = rst.rst_static_gain(a, b, 1, hc)
+    num = np.r_[0.0, b * s_poly.sum()]
+    den = _poly_add(np.convolve(a, r_poly), np.convolve(np.r_[0.0, b], s_poly))
+    n = max(num.size, den.size)
+    y_r = ct.minreal(ct.tf(np.pad(num, (0, n - num.size)), np.pad(den, (0, n - den.size)), ts), verbose=False)
+    poles = ct.poles(y_r)
+    for p in np.roots(a):
+        assert np.min(np.abs(poles - p)) < 1e-6
+
+
+def test_static_gain_default_observer_and_custom_observer() -> None:
+    a, b, _, ts = _underdamped()
+    hc = _pair(0.8, 3.0, ts)
+    r1, s1, t1 = rst.rst_static_gain(a, b, 1, hc)
+    r2, s2, t2 = rst.rst_static_gain(a, b, 1, hc, ho=a)
+    assert np.array_equal(r1, r2) and np.array_equal(s1, s2) and np.array_equal(t1, t2)
+    ho = _double(6.0, ts)
+    r3, s3, _ = rst.rst_static_gain(a, b, 1, hc, ho=ho)
+    lhs = _poly_add(np.convolve(a, r3), np.convolve([0.0, b.sum()], s3))
+    assert np.max(np.abs(_poly_add(lhs, -np.convolve(hc, ho)))) < 1e-12
+
+
+def test_diophantine_matrix_generalizes_sylvester() -> None:
+    a_aug = np.array([1.0, -2.5, 2.0, -0.5])
+    b_aug = np.array([0.0, 0.3, 0.2])
+    assert np.array_equal(rst.diophantine_matrix(a_aug, b_aug, 1, 2), rst.sylvester_matrix(a_aug, b_aug))
+    with pytest.raises(ValueError, match="square"):
+        rst.diophantine_matrix(a_aug, b_aug, 0, 0)
+
+
+def test_static_gain_validation() -> None:
+    a, b, _, ts = _underdamped()
+    hc = _pair(0.8, 3.0, ts)
+    with pytest.raises(ValueError, match="priority"):
+        rst.rst_static_gain(a, b, 1, hc, priority="x")
+    with pytest.raises(ValueError, match="B\\(1\\)"):
+        rst.rst_static_gain(a, np.array([1.0, -1.0]), 1, hc)
+    with pytest.raises(ValueError, match="nk"):
+        rst.rst_static_gain(a, b, 0, hc)
