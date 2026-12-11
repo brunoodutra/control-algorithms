@@ -13,6 +13,8 @@ Data containers
 - :class:`DelayedTransferMatrix` -- MIMO matrix of delayed continuous
   transfer functions (Wood--Berry, Shell), with ZOH discretization.
 - :class:`CstrParameters` -- nonlinear CSTR (Euler recursion).
+- :class:`PropofolPatient` -- FOPTD + Hill + monitor model of the effect of
+  propofol on the WAV_CNS index (van Heusden et al., 2013), stepped in time.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ __all__ = [
     "ContinuousTransferFunction",
     "DelayedTransferMatrix",
     "CstrParameters",
+    "PropofolPatient",
     "servo_motor_raj",
     "servo_motor_rajg",
     "drone_altitude",
@@ -834,3 +837,94 @@ def underdamped_second_order_plant() -> ContinuousTransferFunction:
     :meth:`ContinuousTransferFunction.discretize` (``Ts = 0.05`` s in the PID notebooks).
     """
     return ContinuousTransferFunction(num=[4.0], den=[1.0, 1.2, 4.0], name="underdamped_second_order_plant")
+
+
+# ---------------------------------------------------------------------------
+# Propofol anesthesia (nonlinear patient model)
+# ---------------------------------------------------------------------------
+@dataclass
+class PropofolPatient:
+    """Effect of a propofol infusion on the WAV_CNS depth-of-hypnosis index.
+
+    FOPTD structure of van Heusden et al. (2013), Fig. 1(b), followed by the
+    monitor trending filter of the same paper:
+
+    ``u --> k/(s + k) e^{-T_d s} --> E_LTI --> Hill --> E --> 1/(tau_m s + 1)^2 --> WAV``
+
+    with the Hill function ``E = E0 - E0 E_LTI^gamma / (E50^gamma + E_LTI^gamma)``.
+    ``u`` and ``E_LTI`` are in ug/kg/min, ``E`` and ``WAV`` in index units
+    (about 90 awake, 40-60 general anesthesia). Simulated with step ``dt`` and
+    the input held constant over each step (exact for the linear blocks).
+
+    Parameters
+    ----------
+    e0, td_s, k_per_min, e50, gamma : float
+        Table I parameters (``T_d`` in seconds, ``k`` in 1/min).
+    dt : float, default 1.0
+        Internal step [s]; the delay is rounded to a multiple of it.
+    monitor_tau : float, default 8.0
+        Time constant of each of the two monitor lags [s].
+    """
+
+    e0: float
+    td_s: float
+    k_per_min: float
+    e50: float
+    gamma: float
+    dt: float = 1.0
+    monitor_tau: float = 8.0
+    _x: float = field(init=False, repr=False)
+    _m: np.ndarray = field(init=False, repr=False)
+    _buf: list[float] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.k_per_min <= 0.0 or self.e50 <= 0.0:
+            raise ValueError("k and E50 must be positive (integrating models are not supported).")
+        self.reset()
+
+    def reset(self) -> None:
+        """No drug in the body: ``E_LTI = 0`` and ``WAV = E0``."""
+        self._x = 0.0
+        self._m = np.array([self.e0, self.e0])
+        self._buf = [0.0] * int(round(self.td_s / self.dt))
+
+    @property
+    def u50(self) -> float:
+        """Steady infusion [ug/kg/min] that holds ``WAV = 50``."""
+        return float(self.e50 * ((self.e0 - 50.0) / 50.0) ** (1.0 / self.gamma))
+
+    @property
+    def gain_at_50(self) -> float:
+        """Linearized gain ``(E0 - 50)/u50`` from ``u`` to ``100 - WAV`` (2013, footnote 7)."""
+        return float((self.e0 - 50.0) / self.u50)
+
+    def hill(self, e_lti: float) -> float:
+        """Static Hill nonlinearity ``E(E_LTI)``."""
+        x = max(e_lti, 0.0) ** self.gamma
+        return float(self.e0 - self.e0 * x / (self.e50**self.gamma + x))
+
+    def linear_model(self) -> ContinuousTransferFunction:
+        """Linearization from ``u`` to ``100 - WAV``: ``K k/(s + k) / (tau_m s + 1)^2 e^{-T_d s}`` (time in s)."""
+        k = self.k_per_min / 60.0
+        den = np.convolve([1.0, k], np.convolve([self.monitor_tau, 1.0], [self.monitor_tau, 1.0]))
+        return ContinuousTransferFunction(num=[self.gain_at_50 * k], den=den, delay=self.td_s, name="propofol_linear")
+
+    def output(self) -> float:
+        """Current WAV_CNS value."""
+        return float(self._m[1])
+
+    def advance(self, u: float, duration: float) -> None:
+        """Hold the infusion ``u`` [ug/kg/min] for ``duration`` seconds."""
+        a = np.exp(-self.k_per_min / 60.0 * self.dt)
+        am = np.exp(-self.dt / self.monitor_tau)
+        for _ in range(int(round(duration / self.dt))):
+            if self._buf:
+                self._buf.append(float(u))
+                u_del = self._buf.pop(0)
+            else:
+                u_del = float(u)
+            self._x = a * self._x + (1.0 - a) * u_del
+            e = self.hill(self._x)
+            m1 = am * self._m[0] + (1.0 - am) * e
+            m2 = am * self._m[1] + (1.0 - am) * self._m[0]
+            self._m = np.array([m1, m2])

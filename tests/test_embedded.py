@@ -123,3 +123,61 @@ def test_measurement_range() -> None:
     ctrl = embedded.RstController(np.array([1.0]), np.array([0.0]), np.array([1.0]))
     out = embedded.simulate_rst_loop(a, b, 1, ctrl, -np.ones(20), y_range=(0.0, 5.0))
     assert np.all(out["y"][1:] < 0.0) and np.all(out["y_meas"] == 0.0)
+
+
+def test_plant_loop_matches_rst_loop() -> None:
+    a, b, ts = _plant()
+    s = pid.pole_cancellation_pid(a, b, ts, 0.5)
+    r, d = _r_d()
+    noise = np.random.default_rng(3).normal(0.0, 0.01, r.size)
+    ctrl = embedded.RstController.from_velocity_pid(s, ts, -2.0, 3.0)
+    ref = embedded.simulate_rst_loop(a, b, 1, ctrl, r, d, noise, adc_step=0.01)
+    out = embedded.simulate_plant_loop(embedded.DifferenceEquationPlant(a, b, 1), ctrl, r, ts, d, noise, adc_step=0.01)
+    for key in ("y", "y_meas", "u"):
+        assert np.max(np.abs(out[key] - ref[key])) < TOL
+
+
+def test_infusion_pump_conversion() -> None:
+    pump = embedded.InfusionPump(weight_kg=25.0, concentration_mg_ml=10.0, max_rate_ml_h=1200.0, resolution_ml_h=0.1)
+    # 200 ug/kg/min * 25 kg = 5 mg/min = 300 mg/h = 30 ml/h at 10 mg/ml.
+    assert abs(pump.dose_to_rate(200.0) - 30.0) < 1e-9
+    assert pump.dose_to_rate(-5.0) == 0.0
+    assert pump.dose_to_rate(1e9) == 1200.0
+    assert abs(pump.rate_to_dose(30.0) - 200.0) < 1e-9
+    lo, hi = pump.dose_limits
+    assert lo == 0.0 and abs(hi - 8000.0) < 1e-9
+    assert abs(pump.dose_step - 0.1 / 0.15) < 1e-12
+    assert "float pump_rate_ml_h(float dose)" in pump.to_c()
+    with pytest.raises(ValueError):
+        embedded.InfusionPump(weight_kg=0.0)
+
+
+def _filtered_pid(ao: bool) -> embedded.RstController:
+    f = np.convolve([1.0, -0.7], [1.0, -0.7])
+    s = 0.09 * np.array([7.0, -13.5, 6.52])
+    return embedded.RstController(np.convolve([1.0, -1.0], f), s, s.copy(), 0.0, np.inf, ao_poly=f if ao else None)
+
+
+def test_observer_polynomial_is_inactive_without_saturation() -> None:
+    a, b, _ = _plant()
+    r, d = _r_d()
+    outs = []
+    for ao in (False, True):
+        ctrl = _filtered_pid(ao)
+        ctrl.u_min = -np.inf
+        outs.append(embedded.simulate_rst_loop(a, b, 1, ctrl, r, d=d)["u"])
+    assert np.max(np.abs(outs[0] - outs[1])) < 1e-9
+
+
+def test_observer_polynomial_keeps_noisy_saturation() -> None:
+    # Error held negative, noisy measurement: the input should stay at its lower limit.
+    noise = np.random.default_rng(0).normal(0.0, 2.0, 400)
+    u = {}
+    for ao in (False, True):
+        ctrl = _filtered_pid(ao)
+        ctrl.reset(0.0, 80.0, 50.0)
+        u[ao] = np.array([ctrl.step(50.0, 80.0 + n) for n in noise])
+    # A_o = 1: the clipped filter state rectifies the noise and u drifts up; A_o = filter: it stays near 0.
+    assert np.mean(u[True]) < 0.2 * np.mean(u[False])
+    src = _filtered_pid(True).to_c("f")
+    assert "f_AO[3]" in src and "f_v[" in src
