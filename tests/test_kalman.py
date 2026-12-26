@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy.integrate import solve_ivp
 from scipy.linalg import solve_discrete_are
 
 from control_algorithms.kalman import (
@@ -381,3 +382,25 @@ def test_extended_filter_rejects_a_wrong_jacobian_shape() -> None:
     ekf.reset(np.zeros(2), np.eye(2))
     with pytest.raises(ValueError):
         ekf.update(0.0)
+
+
+@pytest.mark.parametrize("q, jac_f", [(np.ones(2), np.eye(2)), (np.eye(2), np.ones(2))])
+def test_extended_filter_rejects_vectors_where_matrices_are_needed(q: np.ndarray, jac_f: np.ndarray) -> None:
+    ekf = ExtendedKalmanFilter(
+        f=lambda x, u: x, h=lambda x: x[:1], jac_f=lambda x, u: jac_f, jac_h=lambda x: np.eye(1, 2), q=q, r=[[1.0]]
+    )
+    ekf.reset(np.zeros(2), np.eye(2))
+    with pytest.raises(ValueError):
+        ekf.predict()
+
+
+def test_unforced_cart_pendulum_conserves_energy_and_momentum() -> None:
+    big_m, m, l, g = 0.5, 0.1, 0.7, 9.8
+    sol = solve_ivp(
+        lambda _, x: cart_pendulum_rhs(x, 0.0), (0.0, 5.0), [0.0, 0.3, np.pi - 2.0, 1.0], rtol=1e-11, atol=1e-12
+    )
+    _, v, theta, w = sol.y
+    vx, vz = v + l * w * np.cos(theta), -l * w * np.sin(theta)
+    energy = 0.5 * big_m * v**2 + 0.5 * m * (vx**2 + vz**2) + m * g * l * np.cos(theta)
+    assert np.ptp(energy) < 1e-8
+    assert np.ptp(big_m * v + m * vx) < 1e-8

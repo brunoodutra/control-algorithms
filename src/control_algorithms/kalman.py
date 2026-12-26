@@ -495,7 +495,8 @@ class ExtendedKalmanFilter:
     The estimate is propagated through the nonlinear maps; the Jacobians only
     propagate the covariance. ``jac_f`` is evaluated at ``x(k|k), u(k)`` and
     ``jac_h`` at ``x(k|k-1)``. The filter is a first-order approximation: it is
-    not optimal and it can diverge from a poor initial estimate.
+    not optimal and it can diverge from a poor initial estimate. Call
+    :meth:`reset` before the first sample.
 
     Parameters
     ----------
@@ -575,8 +576,11 @@ class ExtendedKalmanFilter:
         """Time update with ``u(k)`` (``None`` means an empty input); returns ``x(k+1|k)``."""
         x_filtered = self.x.ravel()
         u_vec = np.zeros(0) if u is None else np.atleast_1d(np.asarray(u, dtype=float)).ravel()
+        n = x_filtered.size
         jac = np.atleast_2d(self.jac_f(x_filtered, u_vec))
-        q = self.q(x_filtered, u_vec) if callable(self.q) else self.q
+        q = np.atleast_2d(self.q(x_filtered, u_vec) if callable(self.q) else self.q)
+        if jac.shape != (n, n) or q.shape != (n, n):      # broadcasting would hide the mistake
+            raise ValueError("jac_f and q must be (n, n) matrices.")
         self.x = _as_matrix(self.f(x_filtered, u_vec), x_filtered.size)
         self.p = jac @ self.p @ jac.T + q
         return self.x
