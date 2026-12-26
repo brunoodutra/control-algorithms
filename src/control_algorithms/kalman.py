@@ -1,0 +1,259 @@
+"""Discrete-time Kalman filtering.
+
+Notebook ``kalman/kalman_filter.ipynb``: the linear discrete Kalman filter for
+
+``x(k+1) = A x(k) + B u(k) + G w(k)``,  ``y(k) = C x(k) + v(k)``,
+
+with ``w`` and ``v`` zero-mean, white and mutually uncorrelated, of covariances
+``Q_w`` and ``R``. The filter alternates a measurement update,
+
+``K(k) = P(k|k-1) C' S^-1(k)``, ``S(k) = C P(k|k-1) C' + R``,
+``x(k|k) = x(k|k-1) + K(k) [y(k) - C x(k|k-1)]``,
+
+with a time update, ``x(k+1|k) = A x(k|k) + B u(k)`` and
+``P(k+1|k) = A P(k|k) A' + Q``, where ``Q = G Q_w G'``. The covariance
+is propagated in Joseph form, which stays symmetric for any gain.
+
+Neither the gain nor the covariance depends on the measured data, so
+:func:`kalman_covariance_recursion` can produce the whole sequence offline.
+
+Conventions: states are column vectors of shape ``(n, 1)``; ``A (n, n)``,
+``B (n, m)``, ``C (p, n)``, ``Q (n, n)``, ``R (p, p)``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+__all__ = [
+    "KalmanFilter",
+    "kalman_covariance_recursion",
+    "process_noise_covariance",
+]
+
+
+def _as_matrix(x: np.ndarray | list, rows: int | None = None) -> np.ndarray:
+    a = np.atleast_2d(np.asarray(x, dtype=float))
+    if rows is not None and a.shape != (rows, 1):
+        a = a.reshape(rows, 1)
+    return a
+
+
+def process_noise_covariance(g: np.ndarray, q_w: np.ndarray | float) -> np.ndarray:
+    """``Q = G Q_w G^T`` from the noise input matrix and the noise covariance.
+
+    Parameters
+    ----------
+    g : np.ndarray, shape (n, m_w)
+        How the process noise enters the state equation.
+    q_w : np.ndarray, shape (m_w, m_w), or float
+        Covariance of ``w(k)``; a scalar is taken as a 1x1 covariance.
+
+    Returns
+    -------
+    q : np.ndarray, shape (n, n)
+    """
+    g = np.atleast_2d(np.asarray(g, dtype=float))
+    q_w_mat = np.atleast_2d(np.asarray(q_w, dtype=float))
+    return g @ q_w_mat @ g.T
+
+
+def kalman_covariance_recursion(
+    a: np.ndarray,
+    c: np.ndarray,
+    q: np.ndarray,
+    r: np.ndarray,
+    p0: np.ndarray,
+    n_steps: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Gain and covariance sequences of the filter, computed without any measurement.
+
+    Parameters
+    ----------
+    a : np.ndarray, shape (n, n)
+    c : np.ndarray, shape (p, n)
+    q : np.ndarray, shape (n, n)
+        Process noise covariance ``G Q_w G^T``.
+    r : np.ndarray, shape (p, p)
+        Sensor noise covariance, positive definite.
+    p0 : np.ndarray, shape (n, n)
+        Covariance of the initial estimate, ``P(0|-1)``.
+    n_steps : int
+        Number of samples to propagate.
+
+    Returns
+    -------
+    gain : np.ndarray, shape (n_steps, n, p)
+        ``K(k)``.
+    p_filtered : np.ndarray, shape (n_steps, n, n)
+        ``P(k|k)``.
+    p_predicted : np.ndarray, shape (n_steps, n, n)
+        ``P(k|k-1)``.
+
+    Notes
+    -----
+    Chaining the three recursions is a Riccati difference equation. When
+    ``(a, c)`` is detectable and ``q`` is positive semidefinite with the pair
+    ``(a, q)`` stabilizable, the sequences converge to constants; the limit of
+    ``p_predicted`` solves the discrete algebraic Riccati equation of the
+    problem dual to the LQR.
+    """
+    a = np.atleast_2d(np.asarray(a, dtype=float))
+    c = np.atleast_2d(np.asarray(c, dtype=float))
+    q = np.atleast_2d(np.asarray(q, dtype=float))
+    r = np.atleast_2d(np.asarray(r, dtype=float))
+    if n_steps < 1:
+        raise ValueError("n_steps must be >= 1.")
+    n = a.shape[0]
+    eye = np.eye(n)
+    p_pred = np.atleast_2d(np.asarray(p0, dtype=float)).copy()
+    gain = np.empty((n_steps, n, c.shape[0]))
+    p_filtered = np.empty((n_steps, n, n))
+    p_predicted = np.empty((n_steps, n, n))
+    for k in range(n_steps):
+        s = c @ p_pred @ c.T + r
+        k_gain = p_pred @ c.T @ np.linalg.inv(s)
+        i_kc = eye - k_gain @ c
+        p_filt = i_kc @ p_pred @ i_kc.T + k_gain @ r @ k_gain.T
+        gain[k] = k_gain
+        p_filtered[k] = p_filt
+        p_predicted[k] = p_pred
+        p_pred = a @ p_filt @ a.T + q
+    return gain, p_filtered, p_predicted
+
+
+@dataclass
+class KalmanFilter:
+    """Discrete Kalman filter for ``x(k+1) = A x + B u + G w``, ``y = C x + v``.
+
+    Parameters
+    ----------
+    a : np.ndarray, shape (n, n)
+    b : np.ndarray, shape (n, m)
+    c : np.ndarray, shape (p, n)
+    q : np.ndarray, shape (n, n)
+        Process noise covariance ``G Q_w G^T`` (see :func:`process_noise_covariance`).
+    r : np.ndarray, shape (p, p)
+        Sensor noise covariance, positive definite.
+
+    Attributes
+    ----------
+    x : np.ndarray, shape (n, 1)
+        Current estimate: ``x(k|k-1)`` before :meth:`update`, ``x(k|k)`` after.
+    p : np.ndarray, shape (n, n)
+        Covariance of the current estimate.
+    innovation : np.ndarray, shape (p, 1)
+        Last ``y(k) - C x(k|k-1)``.
+    innovation_covariance : np.ndarray, shape (p, p)
+        Last ``S(k) = C P(k|k-1) C^T + R``.
+    gain : np.ndarray, shape (n, p)
+        Last ``K(k)``.
+
+    Examples
+    --------
+    >>> kf = KalmanFilter(a, b, c, q, r)
+    >>> kf.reset(x0, p0)
+    >>> for y_k, u_k in zip(y, u):
+    ...     x_hat = kf.step(y_k, u_k)
+    """
+
+    a: np.ndarray
+    b: np.ndarray
+    c: np.ndarray
+    q: np.ndarray
+    r: np.ndarray
+    x: np.ndarray = field(init=False, repr=False)
+    p: np.ndarray = field(init=False, repr=False)
+    innovation: np.ndarray = field(init=False, repr=False)
+    innovation_covariance: np.ndarray = field(init=False, repr=False)
+    gain: np.ndarray = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.a = np.atleast_2d(np.asarray(self.a, dtype=float))
+        self.b = np.atleast_2d(np.asarray(self.b, dtype=float))
+        self.c = np.atleast_2d(np.asarray(self.c, dtype=float))
+        self.q = np.atleast_2d(np.asarray(self.q, dtype=float))
+        self.r = np.atleast_2d(np.asarray(self.r, dtype=float))
+        n, p = self.a.shape[0], self.c.shape[0]
+        if self.a.shape != (n, n):
+            raise ValueError("a must be square.")
+        if self.c.shape[1] != n or self.b.shape[0] != n:
+            raise ValueError("b and c must have n rows and n columns respectively.")
+        if self.q.shape != (n, n) or self.r.shape != (p, p):
+            raise ValueError("q must be (n, n) and r must be (p, p).")
+        self.reset(np.zeros((n, 1)), np.eye(n))
+
+    @property
+    def n_states(self) -> int:
+        """Number of states ``n``."""
+        return self.a.shape[0]
+
+    @property
+    def n_outputs(self) -> int:
+        """Number of measured outputs ``p``."""
+        return self.c.shape[0]
+
+    def reset(self, x0: np.ndarray, p0: np.ndarray) -> None:
+        """Set the initial estimate ``x(0|-1)`` and its covariance ``P(0|-1)``."""
+        self.x = _as_matrix(x0, self.n_states)
+        self.p = np.atleast_2d(np.asarray(p0, dtype=float)).copy()
+        if self.p.shape != (self.n_states, self.n_states):
+            raise ValueError("p0 must be (n, n).")
+        self.innovation = np.zeros((self.n_outputs, 1))
+        self.innovation_covariance = self.c @ self.p @ self.c.T + self.r
+        self.gain = np.zeros((self.n_states, self.n_outputs))
+
+    def update(self, y: np.ndarray | float) -> np.ndarray:
+        """Measurement update with ``y(k)``; returns ``x(k|k)``.
+
+        Parameters
+        ----------
+        y : np.ndarray, shape (p, 1), or float
+
+        Returns
+        -------
+        x : np.ndarray, shape (n, 1)
+        """
+        y_vec = _as_matrix(y, self.n_outputs)
+        self.innovation = y_vec - self.c @ self.x
+        self.innovation_covariance = self.c @ self.p @ self.c.T + self.r
+        self.gain = self.p @ self.c.T @ np.linalg.inv(self.innovation_covariance)
+        self.x = self.x + self.gain @ self.innovation
+        i_kc = np.eye(self.n_states) - self.gain @ self.c
+        self.p = i_kc @ self.p @ i_kc.T + self.gain @ self.r @ self.gain.T  # Joseph form
+        return self.x
+
+    def predict(self, u: np.ndarray | float | None = None) -> np.ndarray:
+        """Time update with the applied ``u(k)``; returns ``x(k+1|k)``.
+
+        Parameters
+        ----------
+        u : np.ndarray, shape (m, 1), float or None
+            ``None`` means a zero input.
+
+        Returns
+        -------
+        x : np.ndarray, shape (n, 1)
+        """
+        u_vec = np.zeros((self.b.shape[1], 1)) if u is None else _as_matrix(u, self.b.shape[1])
+        self.x = self.a @ self.x + self.b @ u_vec
+        self.p = self.a @ self.p @ self.a.T + self.q
+        return self.x
+
+    def step(self, y: np.ndarray | float, u: np.ndarray | float | None = None) -> np.ndarray:
+        """One sample: measurement update with ``y(k)``, then time update with ``u(k)``.
+
+        Returns
+        -------
+        x_filtered : np.ndarray, shape (n, 1)
+            ``x(k|k)``, taken before the time update.
+        """
+        x_filtered = self.update(y).copy()
+        self.predict(u)
+        return x_filtered
+
+    def predictor_gain(self) -> np.ndarray:
+        """Predictor-form gain ``L = A K`` of the last measurement update, shape (n, p)."""
+        return self.a @ self.gain
