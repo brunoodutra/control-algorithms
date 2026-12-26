@@ -7,6 +7,7 @@ import pytest
 from scipy.linalg import solve_discrete_are
 
 from control_algorithms.kalman import (
+    ExtendedKalmanFilter,
     KalmanFilter,
     StationaryKalmanFilter,
     kalman_covariance_recursion,
@@ -14,7 +15,7 @@ from control_algorithms.kalman import (
     stationary_error_covariance,
     steady_state_kalman_gain,
 )
-from control_algorithms.plants import ball_and_beam
+from control_algorithms.plants import ball_and_beam, cart_pendulum_rhs, inverted_pendulum_cart
 
 TOL = 1e-10
 
@@ -282,3 +283,101 @@ def test_stationary_filter_error_covariance_matches_the_lyapunov_prediction() ->
         x = a @ x + g * (0.5 * rng.normal(size=(n_mc, 1, 1)))
     ratio = np.diag(acc) / np.diag(p_cov)
     assert np.max(np.abs(ratio - 1.0)) < 0.08
+
+
+# ---------------------------------------------------------------------------
+# Extended Kalman filter
+# ---------------------------------------------------------------------------
+def _pendulum_map(x: np.ndarray, u: np.ndarray, ts: float = 0.05) -> np.ndarray:
+    force = u[0]
+    k1 = cart_pendulum_rhs(x, force)
+    k2 = cart_pendulum_rhs(x + 0.5 * ts * k1, force)
+    k3 = cart_pendulum_rhs(x + 0.5 * ts * k2, force)
+    k4 = cart_pendulum_rhs(x + ts * k3, force)
+    return x + ts / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+
+
+def _numerical_jacobian(fun, x: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+    return np.column_stack([(fun(x + eps * e) - fun(x - eps * e)) / (2 * eps) for e in np.eye(x.size)])
+
+
+def test_cart_pendulum_linearizes_to_the_inverted_pendulum_model() -> None:
+    continuous, _ = inverted_pendulum_cart()
+    x0, step = np.zeros(4), 1e-30
+    a = np.column_stack([cart_pendulum_rhs(x0 + 1j * step * e, 0.0).imag / step for e in np.eye(4)])
+    b = cart_pendulum_rhs(x0.astype(complex), 1j * step).imag / step
+    np.testing.assert_allclose(a, continuous.A, atol=1e-12)
+    np.testing.assert_allclose(b, np.ravel(continuous.B), atol=1e-12)
+
+
+def test_extended_filter_reduces_to_the_linear_filter() -> None:
+    a, b, c, _, q, r, p0 = _setup()
+    _, y, u = _simulate(60)
+    x0 = np.zeros((4, 1))
+    linear = KalmanFilter(a, b, c, q, r)
+    extended = ExtendedKalmanFilter(
+        f=lambda x, v: a @ x + b @ v, h=lambda x: c @ x, jac_f=lambda x, v: a, jac_h=lambda x: c, q=q, r=r
+    )
+    linear.reset(x0, p0)
+    extended.reset(x0, p0)
+    for u_k, y_k in zip(u, y):
+        np.testing.assert_allclose(extended.step(y_k, u_k), linear.step(y_k, u_k), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(extended.p, linear.p, rtol=1e-12, atol=1e-15)
+
+
+def test_extended_update_is_one_gauss_newton_step() -> None:
+    h = lambda x: np.array([x[0] + 0.7 * np.sin(x[2]), 0.7 * np.cos(x[2])])
+    r = np.diag([0.01**2, 0.02**2])
+    ekf = ExtendedKalmanFilter(
+        f=_pendulum_map,
+        h=h,
+        jac_f=lambda x, u: _numerical_jacobian(lambda z: _pendulum_map(z, u), x),
+        jac_h=lambda x: _numerical_jacobian(h, x),
+        q=1e-6 * np.eye(4),
+        r=r,
+    )
+    x_pred = np.array([0.1, 0.0, 2.0, 0.3])
+    root = np.random.default_rng(5).standard_normal((4, 4))
+    p_pred = 0.01 * (root @ root.T + np.eye(4))
+    y = h(x_pred) + np.array([0.05, -0.03])
+    ekf.reset(x_pred, p_pred)
+    x_new = ekf.update(y).ravel()
+    jac = _numerical_jacobian(h, x_pred)
+    info = np.linalg.inv(p_pred) + jac.T @ np.linalg.solve(r, jac)
+    expected = x_pred + np.linalg.solve(info, jac.T @ np.linalg.solve(r, y - h(x_pred)))
+    np.testing.assert_allclose(x_new, expected, rtol=1e-9)
+    np.testing.assert_allclose(ekf.p, np.linalg.inv(info), rtol=1e-9)
+
+
+def test_extended_filter_tracks_a_swinging_pendulum() -> None:
+    rng = np.random.default_rng(11)
+    ts, n_samples = 0.05, 160
+    h = lambda x: np.array([x[0], x[0] + 0.7 * np.sin(x[2]), 0.7 * np.cos(x[2])])
+    sigma = np.array([0.002, 0.01, 0.01])
+    u = np.cos(np.pi * ts * np.arange(n_samples))
+    ekf = ExtendedKalmanFilter(
+        f=_pendulum_map,
+        h=h,
+        jac_f=lambda x, v: _numerical_jacobian(lambda z: _pendulum_map(z, v), x),
+        jac_h=lambda x: _numerical_jacobian(h, x),
+        q=1e-6 * np.eye(4),
+        r=np.diag(sigma**2),
+    )
+    x = np.array([0.0, 0.0, np.pi - 2.0, 0.0])
+    ekf.reset(x + np.array([0.05, 0.0, 0.3, 0.0]), np.diag([0.01, 0.1, 0.1, 0.5]))
+    errors = []
+    for k in range(n_samples):
+        y = h(x) + sigma * rng.standard_normal(3)
+        errors.append(ekf.step(y, u[k]).ravel() - x)
+        x = _pendulum_map(x, u[k : k + 1])
+    assert np.all(np.sqrt(np.mean(np.array(errors)[40:] ** 2, axis=0)) < [0.005, 0.05, 0.02, 0.1])
+
+
+def test_extended_filter_rejects_a_wrong_jacobian_shape() -> None:
+    ekf = ExtendedKalmanFilter(
+        f=lambda x, u: x, h=lambda x: x[:1], jac_f=lambda x, u: np.eye(2), jac_h=lambda x: np.eye(2),
+        q=np.eye(2), r=[[1.0]],
+    )
+    ekf.reset(np.zeros(2), np.eye(2))
+    with pytest.raises(ValueError):
+        ekf.update(0.0)

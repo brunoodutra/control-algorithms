@@ -53,6 +53,7 @@ __all__ = [
     "quanser_2dof_discrete_alternative",
     "ball_and_beam",
     "inverted_pendulum_cart",
+    "cart_pendulum_rhs",
     "inverted_pendulum_cart_friction",
     "cstr_narx",
     "cstr_narx_input",
@@ -635,6 +636,43 @@ def inverted_pendulum_cart(
         name="inverted_pendulum_cart",
     )
     return cont, cont.discretize(ts)
+
+
+def cart_pendulum_rhs(
+    x: np.ndarray,
+    u: float,
+    M: float = 0.5,
+    m: float = 0.1,
+    l: float = 0.7,
+    g: float = 9.8,
+) -> np.ndarray:
+    """Right-hand side of the nonlinear cart-pendulum (frictionless, point mass).
+
+    State ``[p, dp/dt, theta, dtheta/dt]`` with ``theta`` measured from the
+    upright position (``theta = pi`` hangs at rest), input ``u`` the force on
+    the cart:
+
+    ``(M + m) p'' + m l theta'' cos(theta) - m l theta'^2 sin(theta) = u``
+    ``l theta'' + p'' cos(theta) = g sin(theta)``
+
+    Its Jacobian at the upright equilibrium is the model of
+    :func:`inverted_pendulum_cart`, which has the same default parameters.
+
+    Parameters
+    ----------
+    x : np.ndarray, shape (4,)
+        Real or complex (complex values allow complex-step differentiation).
+    u : float
+        Force [N].
+
+    Returns
+    -------
+    dx : np.ndarray, shape (4,)
+    """
+    _, v, theta, w = x
+    s, c = np.sin(theta), np.cos(theta)
+    accel = (u + m * l * w * w * s - m * g * s * c) / (M + m * s * s)
+    return np.array([v, accel, w, (g * s - accel * c) / l])
 
 
 def inverted_pendulum_cart_friction(

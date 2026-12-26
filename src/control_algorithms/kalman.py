@@ -24,17 +24,24 @@ equation; :func:`steady_state_kalman_gain` returns it with the constant gains
 observer, and :func:`stationary_error_covariance` gives the error covariance
 of any constant gain through a Lyapunov equation.
 
+Notebook ``kalman/extended_kalman_filter.ipynb``:
+:class:`ExtendedKalmanFilter` carries the same two updates through a nonlinear
+model, propagating the mean through the maps and the covariance through their
+Jacobians.
+
 Conventions: states are column vectors of shape ``(n, 1)``; ``A (n, n)``,
 ``B (n, m)``, ``C (p, n)``, ``Q (n, n)``, ``R (p, p)``.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
 
 __all__ = [
+    "ExtendedKalmanFilter",
     "KalmanFilter",
     "StationaryKalmanFilter",
     "kalman_covariance_recursion",
@@ -478,4 +485,104 @@ class StationaryKalmanFilter:
         self.innovation = y_vec - self.c @ self.x
         x_filtered = self.x + self.k_gain @ self.innovation
         self.x = self.observer_matrix @ self.x + self.b @ u_vec + self.l_gain @ y_vec
+        return x_filtered
+
+
+@dataclass
+class ExtendedKalmanFilter:
+    """Extended Kalman filter for ``x(k+1) = f(x, u) + w``, ``y = h(x) + v``.
+
+    The estimate is propagated through the nonlinear maps; the Jacobians only
+    propagate the covariance. ``jac_f`` is evaluated at ``x(k|k), u(k)`` and
+    ``jac_h`` at ``x(k|k-1)``. The filter is a first-order approximation: it is
+    not optimal and it can diverge from a poor initial estimate.
+
+    Parameters
+    ----------
+    f : callable ``(x, u) -> x_next``
+        Discrete state map; ``x`` and ``x_next`` have shape (n,), ``u`` (m,).
+    h : callable ``x -> y``
+        Measurement map, returns shape (p,).
+    jac_f : callable ``(x, u) -> F``
+        Jacobian of ``f`` with respect to ``x``, shape (n, n).
+    jac_h : callable ``x -> H``
+        Jacobian of ``h``, shape (p, n).
+    q : np.ndarray, shape (n, n), or callable ``(x, u) -> Q``
+        Process noise covariance, constant or state dependent.
+    r : np.ndarray, shape (p, p)
+        Sensor noise covariance, positive definite.
+
+    Attributes
+    ----------
+    x : np.ndarray, shape (n, 1)
+        Current estimate: ``x(k|k-1)`` before :meth:`update`, ``x(k|k)`` after.
+    p : np.ndarray, shape (n, n)
+        Covariance of the current estimate, according to the linearization.
+    innovation : np.ndarray, shape (p, 1)
+        Last ``y(k) - h(x(k|k-1))``.
+    innovation_covariance : np.ndarray, shape (p, p)
+        Last ``S(k) = H P(k|k-1) H^T + R``.
+    gain : np.ndarray, shape (n, p)
+        Last ``K(k)``.
+    """
+
+    f: Callable[[np.ndarray, np.ndarray], np.ndarray]
+    h: Callable[[np.ndarray], np.ndarray]
+    jac_f: Callable[[np.ndarray, np.ndarray], np.ndarray]
+    jac_h: Callable[[np.ndarray], np.ndarray]
+    q: np.ndarray | Callable[[np.ndarray, np.ndarray], np.ndarray]
+    r: np.ndarray
+    x: np.ndarray = field(init=False, repr=False)
+    p: np.ndarray = field(init=False, repr=False)
+    innovation: np.ndarray = field(init=False, repr=False)
+    innovation_covariance: np.ndarray = field(init=False, repr=False)
+    gain: np.ndarray = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.r = np.atleast_2d(np.asarray(self.r, dtype=float))
+        if self.r.shape[0] != self.r.shape[1]:
+            raise ValueError("r must be square.")
+        if not callable(self.q):
+            self.q = np.atleast_2d(np.asarray(self.q, dtype=float))
+
+    def reset(self, x0: np.ndarray, p0: np.ndarray) -> None:
+        """Set the initial estimate ``x(0|-1)`` and its covariance ``P(0|-1)``."""
+        self.x = np.array(x0, dtype=float).reshape(-1, 1)
+        n, p = self.x.shape[0], self.r.shape[0]
+        self.p = np.atleast_2d(np.asarray(p0, dtype=float)).copy()
+        if self.p.shape != (n, n):
+            raise ValueError("p0 must be (n, n).")
+        self.innovation = np.zeros((p, 1))
+        self.innovation_covariance = self.r.copy()
+        self.gain = np.zeros((n, p))
+
+    def update(self, y: np.ndarray | float) -> np.ndarray:
+        """Measurement update with ``y(k)``; returns ``x(k|k)``, shape (n, 1)."""
+        n, p = self.x.shape[0], self.r.shape[0]
+        x_pred = self.x.ravel()
+        jac = np.atleast_2d(self.jac_h(x_pred))
+        if jac.shape != (p, n):
+            raise ValueError("jac_h must return a (p, n) matrix.")
+        self.innovation = _as_matrix(y, p) - _as_matrix(self.h(x_pred), p)
+        self.innovation_covariance = jac @ self.p @ jac.T + self.r
+        self.gain = self.p @ jac.T @ np.linalg.inv(self.innovation_covariance)
+        self.x = self.x + self.gain @ self.innovation
+        i_kh = np.eye(n) - self.gain @ jac
+        self.p = i_kh @ self.p @ i_kh.T + self.gain @ self.r @ self.gain.T  # Joseph form
+        return self.x
+
+    def predict(self, u: np.ndarray | float | None = None) -> np.ndarray:
+        """Time update with ``u(k)`` (``None`` means an empty input); returns ``x(k+1|k)``."""
+        x_filtered = self.x.ravel()
+        u_vec = np.zeros(0) if u is None else np.atleast_1d(np.asarray(u, dtype=float)).ravel()
+        jac = np.atleast_2d(self.jac_f(x_filtered, u_vec))
+        q = self.q(x_filtered, u_vec) if callable(self.q) else self.q
+        self.x = _as_matrix(self.f(x_filtered, u_vec), x_filtered.size)
+        self.p = jac @ self.p @ jac.T + q
+        return self.x
+
+    def step(self, y: np.ndarray | float, u: np.ndarray | float | None = None) -> np.ndarray:
+        """Measurement update with ``y(k)``, then time update with ``u(k)``; returns ``x(k|k)``."""
+        x_filtered = self.update(y).copy()
+        self.predict(u)
         return x_filtered
