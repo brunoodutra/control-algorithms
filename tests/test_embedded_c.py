@@ -6,9 +6,10 @@ generated code with whatever C compiler the machine already has, run it over a
 few hundred samples of a fixed reference/measurement sequence, and compare the
 result sample by sample with the Python reference.
 
-The whole module is skipped when no working compiler is found, so the suite
+The tests that need a compiler skip when no working one is found, so the suite
 still passes without one; a compiler that is found but cannot build the
-generated code is a failure, not a skip.
+generated code is a failure, not a skip. The checks on the drive sequences
+themselves need no compiler and always run.
 """
 
 from __future__ import annotations
@@ -29,13 +30,13 @@ from control_algorithms import embedded
 
 # The C uses float (24-bit mantissa, ~6e-8 relative). Errors enter every
 # multiply-add and are then recirculated by the controller's own recursion, so
-# they grow over a run instead of staying at one ulp. For the unquantized
-# configurations we therefore allow 1e-4 of the largest |u| of the run: four
-# orders of magnitude above one float ulp, still four orders below the
-# actuator resolutions these controllers are built for (5/255 V of a PWM
-# output, 0.1 ml/h of a syringe pump). A real generator bug -- a wrong
-# coefficient, a shift in the wrong direction, a missing term -- is O(1) and
-# cannot hide under it.
+# they grow over a run instead of staying at one ulp: the unquantized I-PD
+# configuration below reaches 1.0e-6 of its peak |u| over 400 samples. The
+# bound is set at 1e-4 of the peak, a hundred times that measurement, to leave
+# room for another compiler's instruction selection. A real generator bug -- a
+# wrong coefficient, a shift in the wrong direction, a missing term -- changes
+# the output by O(1) of the peak (the mutations tried while writing this all
+# exceeded it by seven orders of magnitude) and cannot hide under it.
 REL_TOL = 1e-4
 
 # Quantized configurations are compared as integer multiples of the step, which
@@ -111,7 +112,7 @@ def _unix_candidates() -> list[CCompiler]:
 
 @functools.lru_cache(maxsize=1)
 def _compiler() -> CCompiler | None:
-    """First candidate that compiles and runs a trivial program, or None."""
+    """First candidate that builds and runs a trivial program, or None."""
     candidates = _unix_candidates()
     msvc = _msvc_candidate()
     if msvc is not None:
@@ -121,10 +122,12 @@ def _compiler() -> CCompiler | None:
         with tempfile.TemporaryDirectory() as tmp:
             try:
                 code, _log, exe = cand.build(probe, Path(tmp), "probe")
-            except OSError:
+                if code != 0 or not exe.exists():
+                    continue
+                if cand.run(exe, Path(tmp)) == [1.0]:
+                    return cand
+            except (OSError, ValueError, AssertionError):
                 continue
-            if code == 0 and exe.exists():
-                return cand
     return None
 
 
@@ -287,6 +290,29 @@ def test_quantized_output_is_not_near_a_rounding_tie(config: str) -> None:
         scale = 1.0 + 1e-6 * rng.uniform(-1.0, 1.0, (2, r.size))
         moved = np.round(_python_reference(ctrl, r * scale[0], y * scale[1]) / ctrl.u_step) != idx
         assert not moved.any(), f"{moved.sum()} samples sit on a rounding tie (first at k={np.argmax(moved)})"
+
+
+def test_generated_controller_c_rounds_halves_like_numpy(tmp_path: Path) -> None:
+    """Exact halves: ``np.round`` rounds them to even, C ``roundf`` away from zero.
+
+    ``R = T = 1``, ``S = 0`` makes ``u(k) = quantize(r(k), u_step)`` with no
+    state, so a 0.5 step and references at a quarter put every sample exactly
+    on a tie -- in both directions, which the pump's clipping to positive
+    rates hides. It is also the only configuration with ``NR = NS = NT = 0``,
+    so it covers the empty-history paths of the generated loops.
+    """
+    comp = _require_compiler()
+    ctrl = embedded.RstController(np.array([1.0]), np.array([0.0]), np.array([1.0]), u_step=0.5)
+    r = np.array([0.25, 0.75, 1.25, 1.75, -0.25, -0.75, -1.25, -1.75])
+    u_py = _python_reference(ctrl, r, np.zeros(r.size))
+    assert np.array_equal(u_py, [0.0, 1.0, 1.0, 2.0, 0.0, -1.0, -1.0, -2.0])  # halves to even
+
+    code, log, exe = comp.build(
+        ctrl.to_c("tie") + "\n" + _controller_harness("tie", r, np.zeros(r.size)), tmp_path, "tie"
+    )
+    assert code == 0, f"{comp.name} failed to compile the generated C:\n{log}"
+    u_c = np.array(comp.run(exe, tmp_path)[: r.size])
+    assert np.array_equal(u_c, u_py), f"C {u_c} vs Python {u_py}"
 
 
 def test_generated_pump_c_matches_python(tmp_path: Path) -> None:
