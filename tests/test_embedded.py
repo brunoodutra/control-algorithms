@@ -101,7 +101,7 @@ def test_c_code_contains_coefficients() -> None:
     ctrl = embedded.RstController.from_ipd(1.0, 2.0, 0.1, 0.05, 0.0, 5.0, u_step=5.0 / 255)
     src = ctrl.to_c("rc")
     assert "float rc_step(float r, float y)" in src and "void rc_reset(void)" in src
-    assert f"{ctrl.s_poly[0]:.9e}f" in src and "roundf" in src
+    assert f"{ctrl.s_poly[0]:.9e}f" in src and "rc_round_half_even(acc /" in src
 
 
 def test_robustness_helpers_match_pid_module() -> None:
