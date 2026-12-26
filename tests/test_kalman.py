@@ -6,7 +6,14 @@ import numpy as np
 import pytest
 from scipy.linalg import solve_discrete_are
 
-from control_algorithms.kalman import KalmanFilter, kalman_covariance_recursion, process_noise_covariance
+from control_algorithms.kalman import (
+    KalmanFilter,
+    StationaryKalmanFilter,
+    kalman_covariance_recursion,
+    process_noise_covariance,
+    stationary_error_covariance,
+    steady_state_kalman_gain,
+)
 from control_algorithms.plants import ball_and_beam
 
 TOL = 1e-10
@@ -185,3 +192,93 @@ def test_rejects_inconsistent_shapes() -> None:
         KalmanFilter(np.ones((2, 3)), np.ones((2, 1)), np.array([[1.0, 0.0]]), np.eye(2), np.eye(1))
     with pytest.raises(ValueError):
         kalman_covariance_recursion(a, np.array([[1.0, 0.0]]), np.eye(2), np.eye(1), np.eye(2), 0)
+
+
+# ---------------------------------------------------------------------------
+# Steady-state filter (notebook kalman/steady_state_kalman.ipynb)
+# ---------------------------------------------------------------------------
+def test_both_dare_solvers_agree_and_leave_no_residual() -> None:
+    a, _, c, _, q, r, _ = _setup()
+    p_pencil, k_pencil, l_pencil = steady_state_kalman_gain(a, c, q, r)
+    p_iter, _, _ = steady_state_kalman_gain(a, c, q, r, method="iteration")
+    scale = np.max(np.abs(p_pencil))
+
+    def residual(p: np.ndarray) -> float:
+        s = c @ p @ c.T + r
+        res = a @ p @ a.T - a @ p @ c.T @ np.linalg.solve(s, c @ p @ a.T) + q - p
+        return float(np.max(np.abs(res)) / scale)
+
+    assert residual(p_pencil) < TOL
+    assert residual(p_iter) < TOL
+    assert np.max(np.abs(p_pencil - p_iter)) / scale < TOL
+    assert np.max(np.abs(p_pencil - p_pencil.T)) / scale < TOL
+    assert np.min(np.linalg.eigvalsh(p_pencil)) > -1e-12
+    assert np.allclose(l_pencil, a @ k_pencil)
+    assert np.max(np.abs(np.linalg.eigvals(a - l_pencil @ c))) < 1.0
+
+
+def test_steady_state_solution_matches_scipy_and_the_recursion() -> None:
+    a, _, c, _, q, r, p0 = _setup()
+    p_cov, _, _ = steady_state_kalman_gain(a, c, q, r)
+    p_are = solve_discrete_are(a.T, c.T, q, r)
+    _, _, p_pred = kalman_covariance_recursion(a, c, q, r, p0, 600)
+    scale = np.max(np.abs(p_cov))
+    assert np.max(np.abs(p_cov - p_are)) / scale < TOL
+    assert np.max(np.abs(p_cov - p_pred[-1])) / scale < TOL
+
+
+def test_lyapunov_covariance_equals_the_riccati_solution_and_is_minimal() -> None:
+    a, _, c, _, q, r, _ = _setup()
+    p_cov, _, l_gain = steady_state_kalman_gain(a, c, q, r)
+    pi_opt = stationary_error_covariance(a, c, q, r, l_gain)
+    assert np.max(np.abs(pi_opt - p_cov)) / np.max(np.abs(p_cov)) < TOL
+
+    trace_opt = np.trace(pi_opt)
+    for alpha in (0.6, 0.8, 0.9, 1.1, 1.3, 1.8):
+        pi_alpha = stationary_error_covariance(a, c, q, r, alpha * l_gain)
+        assert np.trace(pi_alpha) > trace_opt
+
+
+def test_stationary_error_covariance_rejects_an_unstable_gain() -> None:
+    a, _, c, _, q, r, _ = _setup()
+    _, _, l_gain = steady_state_kalman_gain(a, c, q, r)
+    with pytest.raises(ValueError):
+        stationary_error_covariance(a, c, q, r, 3.0 * l_gain)
+    with pytest.raises(ValueError):
+        steady_state_kalman_gain(a, c, q, r, method="schur")
+
+
+def test_stationary_filter_reaches_the_same_estimate_as_the_recursion() -> None:
+    a, b, c, _, q, r, p0 = _setup()
+    _, y, u = _simulate(400)
+    kf = KalmanFilter(a, b, c, q, r)
+    kf.reset(np.zeros((a.shape[0], 1)), p0)
+    x_var = np.array([kf.step(y[k], u[k]) for k in range(len(y))])[:, :, 0]
+
+    ss = StationaryKalmanFilter.design(a, b, c, q, r)
+    x_const = np.array([ss.step(y[k], u[k]) for k in range(len(y))])[:, :, 0]
+
+    # The transient differs; once the recursion has converged the two agree.
+    assert np.max(np.abs(x_const[200:] - x_var[200:])) < 1e-8
+    assert np.max(np.abs(x_const[:5] - x_var[:5])) > 1e-3
+
+
+def test_stationary_filter_error_covariance_matches_the_lyapunov_prediction() -> None:
+    a, b, c, g, q, r, _ = _setup()
+    n, p = a.shape[0], c.shape[0]
+    p_cov, _, l_gain = steady_state_kalman_gain(a, c, q, r)
+    rng = np.random.default_rng(5)
+    sigma_v = np.sqrt(np.diag(r))
+    n_mc, n_burn, n_keep = 3000, 120, 200
+    x = np.zeros((n_mc, n, 1))
+    x_hat = np.zeros((n_mc, n, 1))
+    acc = np.zeros((n, n))
+    for k in range(n_burn + n_keep):
+        y = c @ x + sigma_v[:, None] * rng.normal(size=(n_mc, p, 1))
+        if k >= n_burn:
+            e = (x - x_hat)[:, :, 0]
+            acc += e.T @ e / (n_mc * n_keep)
+        x_hat = a @ x_hat + l_gain @ (y - c @ x_hat)
+        x = a @ x + g * (0.5 * rng.normal(size=(n_mc, 1, 1)))
+    ratio = np.diag(acc) / np.diag(p_cov)
+    assert np.max(np.abs(ratio - 1.0)) < 0.08
