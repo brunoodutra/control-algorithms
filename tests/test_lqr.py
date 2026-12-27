@@ -9,6 +9,7 @@ from scipy.linalg import solve_discrete_are
 from control_algorithms.lqr import (
     IncrementalLqr,
     LqgController,
+    StateSpaceServo,
     discrete_lqr,
     finite_horizon_lqr,
     incremental_model,
@@ -205,3 +206,51 @@ def test_lqg_rejects_wrong_shapes() -> None:
         LqgController.design(a, b, c, q, r, q_noise, np.diag(r_noise))
     with pytest.raises(ValueError):
         LqgController(a, b, c, np.zeros((1, 4)), np.zeros((2, 4)))
+
+
+# ---------------------------------------------------------------------------
+# Two-degree-of-freedom servo
+# ---------------------------------------------------------------------------
+def _servo(state_weight: float = 1.0, k_model: np.ndarray | None = None, **limits: float) -> StateSpaceServo:
+    a, b, _, r = _mimo()
+    c = np.asarray(quanser_2dof().C)
+    if k_model is None:
+        k_model, _, _ = discrete_lqr(a, b, np.diag([5.0, 5.0, 1.0, 1.0]), np.eye(2))
+    q = state_weight * np.diag([10.0, 10.0, 1.0, 1.0])
+    return StateSpaceServo.design(a, b, c, q, r, 1e-4 * b @ b.T, 1e-3 * np.eye(2), 1e-6 * np.eye(2), k_model, **limits)
+
+
+def _run_servo(servo: StateSpaceServo, disturbance: np.ndarray, gain: float = 1.0, n_steps: int = 600) -> np.ndarray:
+    x, y = np.zeros(4), np.zeros((n_steps, 2))
+    for k in range(n_steps):
+        y[k] = servo.c @ x
+        u = servo.step(y[k], [0.3, -0.2])
+        x = servo.a @ x + gain * servo.b @ (u + disturbance)
+    return y
+
+
+def test_servo_reference_response_does_not_depend_on_the_feedback() -> None:
+    slow, fast = _servo(0.01), _servo(10.0)
+    y_slow, y_fast = _run_servo(slow, np.zeros(2)), _run_servo(fast, np.zeros(2))
+    x, y_model = np.zeros(4), np.zeros_like(y_slow)
+    for k in range(len(y_model)):
+        y_model[k] = slow.c @ x
+        x = slow.a @ x + slow.b @ (-slow.k_model @ x + slow.n_model @ [0.3, -0.2])
+    np.testing.assert_allclose(y_slow, y_model, atol=1e-10)
+    np.testing.assert_allclose(y_fast, y_model, atol=1e-10)
+
+
+@pytest.mark.parametrize("gain", [1.0, 1.2])
+def test_servo_removes_the_offset_of_a_constant_disturbance(gain: float) -> None:
+    y = _run_servo(_servo(), np.array([0.5, -0.8]), gain)
+    np.testing.assert_allclose(y[-1], [0.3, -0.2], atol=1e-6)
+
+
+def test_servo_recovers_from_saturation() -> None:
+    y = _run_servo(_servo(u_min=-1.0, u_max=1.0), np.array([0.2, -0.3]), n_steps=1500)
+    np.testing.assert_allclose(y[-1], [0.3, -0.2], atol=1e-6)
+
+
+def test_servo_rejects_an_unstable_reference_model() -> None:
+    with pytest.raises(ValueError):
+        _servo(k_model=np.zeros((2, 4)))
