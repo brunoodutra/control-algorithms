@@ -300,7 +300,7 @@ def steady_state_kalman_gain(
         Sensor noise covariance, positive definite.
     method : {"pencil", "iteration"}
         ``"pencil"`` reads ``P = X2 X1^-1`` off the stable deflating subspace of
-        the symplectic pencil (direct, one eigendecomposition); ``"iteration"``
+        the symplectic pencil (direct, one ordered QZ decomposition); ``"iteration"``
         runs the Riccati difference equation to its fixed point.
     tol, max_iter : float, int
         Stopping rule of ``"iteration"`` only.
@@ -340,19 +340,23 @@ def steady_state_kalman_gain(
         else:
             raise RuntimeError("the Riccati iteration did not converge; try method='pencil'.")
     elif method == "pencil":
-        from scipy.linalg import eig
+        from scipy.linalg import ordqz
 
         zero, eye = np.zeros((n, n)), np.eye(n)
         pencil_l = np.block([[a.T, zero], [-q, eye]])
         pencil_m = np.block([[eye, c.T @ np.linalg.solve(r, c)], [zero, a]])
-        values, vectors = eig(pencil_l, pencil_m)
-        order = np.argsort(np.abs(values))
-        stable = order[:n]
-        if np.max(np.abs(values[stable])) >= 1.0 or np.min(np.abs(values[order[n:]])) <= 1.0:
+        # Ordered Schur basis, not eigenvectors: a plant with dead time has repeated
+        # poles at zero, whose eigenvectors are parallel.
+        _, _, alpha, beta, _, z = ordqz(pencil_l, pencil_m, sort="iuc", output="real")
+        inside = np.abs(alpha) < np.abs(beta)
+        if not (inside[:n].all() and not inside[n:].any()):
             raise ValueError("no stabilizing solution: the pencil has eigenvalues on the unit circle.")
-        x1, x2 = vectors[:n, stable], vectors[n:, stable]
-        p_cov = np.real(x2 @ np.linalg.inv(x1))
+        p_cov = np.linalg.solve(z[:n, :n].T, z[n:, :n].T).T
         p_cov = 0.5 * (p_cov + p_cov.T)
+        s = c @ p_cov @ c.T + r
+        residual = a @ p_cov @ a.T - a @ p_cov @ c.T @ np.linalg.solve(s, c @ p_cov @ a.T) + q - p_cov
+        if np.max(np.abs(residual)) > 1e-6 * max(np.max(np.abs(p_cov)), np.max(np.abs(q))):
+            raise ValueError("the Riccati solution is inaccurate: check stabilizability or rescale the model.")
     else:
         raise ValueError("method must be 'pencil' or 'iteration'.")
     k_gain = p_cov @ c.T @ np.linalg.inv(c @ p_cov @ c.T + r)

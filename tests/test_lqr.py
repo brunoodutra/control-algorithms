@@ -115,3 +115,21 @@ def test_wrong_shapes_are_rejected() -> None:
         finite_horizon_lqr(a, b, q, r, np.ones(3), 5)
     with pytest.raises(ValueError):
         incremental_model(a, b, C)
+
+
+@pytest.mark.parametrize("delay", [1, 2, 3, 5, 10])
+def test_stationary_gain_with_input_delay(delay: int) -> None:
+    """Dead time gives repeated poles at zero, where an eigenvector basis breaks down."""
+    a_p, b_p = _plant()
+    n = 2 + delay
+    a, b = np.zeros((n, n)), np.zeros((n, 1))
+    a[:2, :2], a[:2, 2] = a_p, b_p[:, 0]
+    a[2 : n - 1, 3:n] = np.eye(delay - 1)
+    b[-1] = 1.0
+    a_aug, b_aug = incremental_model(a, b, np.hstack([C, np.zeros((1, delay))]))
+    q = np.diag(np.r_[np.zeros(n), 1.0])
+    k_gain, p, _ = discrete_lqr(a_aug, b_aug, q, 1.0)
+    p_ref = solve_discrete_are(a_aug, b_aug, q, np.eye(1))
+    k_ref = np.linalg.solve(1.0 + b_aug.T @ p_ref @ b_aug, b_aug.T @ p_ref @ a_aug)
+    np.testing.assert_allclose(p, p_ref, atol=1e-9 * np.max(p_ref))
+    np.testing.assert_allclose(k_gain, k_ref, atol=1e-9 * np.max(np.abs(k_ref)))
