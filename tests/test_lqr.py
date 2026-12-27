@@ -6,7 +6,14 @@ import numpy as np
 import pytest
 from scipy.linalg import solve_discrete_are
 
-from control_algorithms.lqr import IncrementalLqr, discrete_lqr, finite_horizon_lqr, incremental_model
+from control_algorithms.lqr import (
+    IncrementalLqr,
+    LqgController,
+    discrete_lqr,
+    finite_horizon_lqr,
+    incremental_model,
+    lqg_cost,
+)
 from control_algorithms.plants import inverted_pendulum_cart, quanser_2dof
 from control_algorithms.utils.simulate import c2d_zoh
 
@@ -133,3 +140,68 @@ def test_stationary_gain_with_input_delay(delay: int) -> None:
     k_ref = np.linalg.solve(1.0 + b_aug.T @ p_ref @ b_aug, b_aug.T @ p_ref @ a_aug)
     np.testing.assert_allclose(p, p_ref, atol=1e-9 * np.max(p_ref))
     np.testing.assert_allclose(k_gain, k_ref, atol=1e-9 * np.max(np.abs(k_ref)))
+
+
+# ---------------------------------------------------------------------------
+# LQG
+# ---------------------------------------------------------------------------
+def _lqg_problem() -> tuple[np.ndarray, ...]:
+    """Inverted pendulum, cart position and angle measured, noise force on the cart."""
+    _, plant = inverted_pendulum_cart(ts=0.02)
+    a, b = np.asarray(plant.A), np.asarray(plant.B)
+    c = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+    return a, b, c, np.diag([10.0, 0.0, 10.0, 0.0]), np.array([[0.1]]), 0.05**2 * b @ b.T, np.diag([0.002, 0.005]) ** 2
+
+
+def _closed_loop(controller: LqgController) -> np.ndarray:
+    ac, bc, cc, dc = controller.compensator()
+    a, b, c = controller.a, controller.b, controller.c
+    return np.block([[a + b @ dc @ c, b @ cc], [bc @ c, ac]])
+
+
+def test_lqg_poles_are_those_of_regulator_and_filter() -> None:
+    a, b, c, q, r, q_noise, r_noise = _lqg_problem()
+    controller = LqgController.design(a, b, c, q, r, q_noise, r_noise)
+    separate = np.r_[
+        np.linalg.eigvals(a - b @ controller.k_gain), np.linalg.eigvals(a - a @ controller.k_filter @ c)
+    ]
+    np.testing.assert_allclose(np.poly(_closed_loop(controller)), np.poly(separate), atol=1e-9)
+
+
+def test_lqg_cost_matches_the_closed_loop_covariance() -> None:
+    a, b, c, q, r, q_noise, r_noise = _lqg_problem()
+    controller = LqgController.design(a, b, c, q, r, q_noise, r_noise)
+    _, bc, cc, dc = controller.compensator()
+    m = _closed_loop(controller)
+    v = np.vstack([b @ dc, bc])                                  # sensor noise into [x; x_pred]
+    noise = v @ r_noise @ v.T
+    noise[:4, :4] += q_noise
+    cov = np.linalg.solve(np.eye(64) - np.kron(m, m), noise.ravel()).reshape(8, 8)
+    u_row = np.hstack([dc @ c, cc])
+    cost = np.trace(q @ cov[:4, :4]) + np.trace(r @ (u_row @ cov @ u_row.T + dc @ r_noise @ dc.T))
+    assert sum(lqg_cost(a, b, c, q, r, q_noise, r_noise)) == pytest.approx(cost, rel=1e-8)
+
+
+def test_lqg_step_equals_the_compensator_form() -> None:
+    controller = LqgController.design(*_lqg_problem())
+    ac, bc, cc, dc = controller.compensator()
+    z = np.zeros(4)
+    for y in np.random.default_rng(4).normal(0.0, 0.01, (60, 2)):
+        np.testing.assert_allclose(controller.step(y), cc @ z + dc @ y, atol=1e-11)
+        z = ac @ z + bc @ y
+
+
+def test_lqg_filter_receives_the_saturated_input() -> None:
+    a, b, c, *rest = _lqg_problem()
+    controller = LqgController.design(a, b, c, *rest, u_min=-1.0, u_max=1.0)
+    u = controller.step([0.0, 0.3])
+    assert abs(u.item()) == 1.0
+    np.testing.assert_allclose(controller.x_pred, a @ controller.x_hat + b @ u)
+
+
+def test_lqg_rejects_wrong_shapes() -> None:
+    a, b, c, q, r, q_noise, r_noise = _lqg_problem()
+    with pytest.raises(ValueError):
+        LqgController.design(a, b, c, q, r, q_noise, np.diag(r_noise))
+    with pytest.raises(ValueError):
+        LqgController(a, b, c, np.zeros((1, 4)), np.zeros((2, 4)))
