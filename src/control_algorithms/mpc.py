@@ -434,6 +434,9 @@ class OutputFeedbackMpc:
     noise. Because the load enters only through its changes, a constant one leaves
     no offset. The filter is told the move really applied, after the limits.
 
+    The loop starts at rest with zero output and the allowed input closest to zero;
+    building this object also resets the controller.
+
     Parameters
     ----------
     a, b : np.ndarray, shapes (n, n) and (n, m)
@@ -482,8 +485,7 @@ class OutputFeedbackMpc:
                 raise ValueError(f"{name} must be symmetric positive definite.")
         _, self.kalman_gain, l_gain = steady_state_kalman_gain(self._a, self._c, self._b @ q_load @ self._b.T, r_noise)
         self.observer_poles = np.linalg.eigvals(self._a - l_gain @ self._c)
-        self.xi = np.zeros(n + p)
-        self._xi_predicted = np.zeros(n + p)
+        self.reset(u0=np.clip(0.0, controller.u_min, controller.u_max))
 
     def reset(self, y0: np.ndarray | float = 0.0, u0: np.ndarray | float = 0.0) -> None:
         """Start at rest with output ``y0`` and the input ``u0`` already applied."""

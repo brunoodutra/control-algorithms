@@ -392,3 +392,19 @@ def test_more_outputs_than_inputs_is_rejected() -> None:
     (a, b, _), controller = _limited("tall")
     with pytest.raises(ValueError, match="more outputs"):
         OutputFeedbackMpc(a, b, controller, 1.0, 0.01)
+
+
+@pytest.mark.parametrize("u_min", [-5.0, 0.5])
+def test_a_reused_controller_starts_again(u_min: float) -> None:
+    a, b, c = _plant("drone")
+
+    def controller() -> ConstrainedMpc:
+        return ConstrainedMpc(a, b, c, 20, 4, 1.0, 0.1, -0.1, 0.1, u_min, 5.0)
+
+    used, fresh = controller(), OutputFeedbackMpc(a, b, controller(), 1.0, 0.01)
+    first = OutputFeedbackMpc(a, b, used, 2.0, 0.01)
+    for _ in range(10):
+        first.step(0.1, 1.0)
+    again = OutputFeedbackMpc(a, b, used, 1.0, 0.01)
+    for _ in range(5):
+        np.testing.assert_allclose(again.step(0.1, 1.0), fresh.step(0.1, 1.0), atol=1e-12)
