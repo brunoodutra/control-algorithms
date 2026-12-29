@@ -516,3 +516,13 @@ def test_uhpc_rejects_a_weight_that_cancels_the_step_response() -> None:
     h = UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, 2, 5, 0.1).h
     with pytest.raises(ValueError, match="zero"):
         UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, 2, 5, -h)
+
+
+def test_uhpc_input_range_that_excludes_zero() -> None:
+    uhpc = UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, 3, 6, 0.05, 0.4, 2.0)
+    y, u = _uhpc_run(uhpc, 3, 300, load=0.2, noise=0.01)
+    _, u_rst = _uhpc_run(uhpc.rst(), 3, 300, load=0.2, noise=0.01)
+    np.testing.assert_allclose(u, u_rst, atol=1e-9)
+    assert np.min(u) >= 0.4 and np.max(u) <= 2.0
+    with pytest.raises(ValueError):
+        uhpc.reset(u0=0.0)

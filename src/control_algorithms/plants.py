@@ -486,8 +486,9 @@ def wood_berry_column() -> DelayedTransferMatrix:
         \\frac{-3.8 e^{-8s}}{14.9 s + 1} \\\\ \\frac{4.9 e^{-3s}}{13.2 s + 1}
         \\end{bmatrix}
 
-    ``Ts = 1`` s is a typical sampling period; discretize with :meth:`DelayedTransferMatrix.discretize` or
-    :meth:`DelayedTransferMatrix.to_state_space`.
+    Time constants and delays are in minutes; ``Ts = 1`` min is a typical
+    sampling period. Discretize with :meth:`DelayedTransferMatrix.discretize`
+    or :meth:`DelayedTransferMatrix.to_state_space`.
     """
     return DelayedTransferMatrix(
         elements=(

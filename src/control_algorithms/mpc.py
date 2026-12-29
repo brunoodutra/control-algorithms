@@ -543,7 +543,8 @@ class UnrestrictedHorizonController:
     weight : float
         Weight of the present move, with the sign of ``h``.
     u_min, u_max : float
-        Limits. The applied input is clipped, and the predictor is told.
+        Limits. The applied input is clipped, and the predictor is told. The loop
+        starts with the allowed input closest to zero.
 
     Attributes
     ----------
@@ -613,10 +614,13 @@ class UnrestrictedHorizonController:
         tail = np.append(tail, np.zeros(max(a_int.size - tail.size, 0)))
         characteristic = np.append(characteristic, np.zeros(tail.size - characteristic.size)) + tail
         self.poles = np.roots(characteristic)
-        self.reset()
+        self._u_start = min(max(0.0, self.u_min), self.u_max)
+        self.reset(self._u_start)
 
     def reset(self, u0: float = 0.0, y0: float = 0.0) -> None:
-        """Start at rest with output ``y0`` and the input ``u0`` already applied."""
+        """Start at rest with output ``y0`` and the input ``u0``, inside its limits, already applied."""
+        if not self.u_min <= u0 <= self.u_max:
+            raise ValueError("u0 is outside the input limits.")
         n = self._b.size
         # Rest of the innovation form with y = y0 and no moves: x_i = -(a_{i+1} + ... + a_n) y0.
         a_int = -self._a[:, 0]
@@ -636,4 +640,6 @@ class UnrestrictedHorizonController:
 
     def rst(self, ts: float = 1.0) -> RstController:
         """The same controller as an :class:`~control_algorithms.embedded.RstController`, which generates C code."""
-        return RstController(self.r_poly, self.s_poly, self.t_poly, self.u_min, self.u_max, ts, ao_poly=self._c)
+        controller = RstController(self.r_poly, self.s_poly, self.t_poly, self.u_min, self.u_max, ts, ao_poly=self._c)
+        controller.reset(u0=self._u_start)
+        return controller
