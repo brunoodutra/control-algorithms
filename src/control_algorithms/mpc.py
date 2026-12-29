@@ -20,6 +20,10 @@ Notebook ``mpc/mpc_kalman_mimo.ipynb``: when only noisy outputs are measured,
 :class:`OutputFeedbackMpc` estimates ``xi`` with a stationary Kalman filter
 written on the incremental model, which removes constant loads without offset.
 
+Notebook ``mpc/uhpc.ipynb``: :class:`UnrestrictedHorizonController` predicts a
+single output, ``N`` samples ahead, from a model with noise polynomial ``C``, and
+computes a single move with one division.
+
 Conventions: ``A (n, n)``, ``B (n, m)``, ``C (p, n)``, output weight ``Q (p, p)``,
 move weight ``R (m, m)``. Stacked vectors go sample by sample.
 """
@@ -30,10 +34,19 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from control_algorithms.embedded import RstController
 from control_algorithms.kalman import steady_state_kalman_gain
 from control_algorithms.lqr import incremental_model
 
-__all__ = ["ConstrainedMpc", "OutputFeedbackMpc", "QpSolution", "StateSpaceMpc", "hildreth_qp", "prediction_matrices"]
+__all__ = [
+    "ConstrainedMpc",
+    "OutputFeedbackMpc",
+    "QpSolution",
+    "StateSpaceMpc",
+    "UnrestrictedHorizonController",
+    "hildreth_qp",
+    "prediction_matrices",
+]
 
 
 def _matrix(x: np.ndarray | float, shape: tuple[int, int] | None, name: str) -> np.ndarray:
@@ -503,3 +516,124 @@ class OutputFeedbackMpc:
         u = self.controller._step_incremental(self.xi, r)
         self._xi_predicted = self._a @ self.xi + self._b @ (u - u_prev)
         return u
+
+
+class UnrestrictedHorizonController:
+    """Unrestricted horizon predictive control (UHPC) of a single-input single-output plant.
+
+    For ``A (1 - q^-1) y(k) = q^-nk B du(k) + C e(k)``, the output at ``k + N`` is
+    predicted with the input held after the present move, and that move is
+
+    ``du(k) = [r - free response at k + N] / (weight + h)``,
+
+    where ``h`` is the step response of the plant after ``N - nk + 1`` samples. It is
+    the MPC with one free move that looks only at the last output, with move weight
+    ``weight * h``. For a stable plant and a long horizon the closed loop keeps the
+    poles of the plant and adds one at ``weight / (weight + static gain)``.
+
+    Parameters
+    ----------
+    a, b, c : np.ndarray
+        Polynomials in powers of ``q^-1``; ``a[0] = c[0] = 1``, and ``b[0]`` multiplies
+        ``u(k - nk)``. ``c`` must have its roots inside the unit circle.
+    nk : int
+        Delay, at least 1.
+    horizon : int
+        ``N >= nk``. Only ``N - nk`` matters to the response.
+    weight : float
+        Weight of the present move, with the sign of ``h``.
+    u_min, u_max : float
+        Limits. The applied input is clipped, and the predictor is told.
+
+    Attributes
+    ----------
+    h : float
+    r_poly, s_poly, t_poly : np.ndarray
+        The same law as ``R u(k) = T r(k) - S y(k)``.
+    poles : np.ndarray
+        Closed-loop poles from reference to output; the roots of ``C`` are cancelled.
+        No horizon guarantees stability, so they should be checked.
+    """
+
+    def __init__(
+        self,
+        a: np.ndarray,
+        b: np.ndarray,
+        c: np.ndarray,
+        nk: int,
+        horizon: int,
+        weight: float,
+        u_min: float = -np.inf,
+        u_max: float = np.inf,
+    ) -> None:
+        a, b, c = (np.atleast_1d(np.asarray(v, dtype=float)) for v in (a, b, c))
+        if a[0] != 1.0 or c[0] != 1.0:
+            raise ValueError("a and c must be monic.")
+        if nk < 1 or horizon < nk:
+            raise ValueError("the horizon must be at least the delay, and the delay at least 1.")
+        if c.size > 1 and np.max(np.abs(np.roots(c))) >= 1.0:
+            raise ValueError("c must have its roots inside the unit circle.")
+        if u_min > u_max:
+            raise ValueError("u_min must not exceed u_max.")
+        a_int = np.convolve(a, [1.0, -1.0])
+        n = max(a_int.size - 1, b.size, c.size - 1)
+        a_int, b, c = (np.append(v, np.zeros(size - v.size)) for v, size in ((a_int, n + 1), (b, n), (c, n + 1)))
+        self._a = np.hstack([-a_int[1:, None], np.eye(n)[:, : n - 1]])
+        self._b, self._gamma = b, c[1:] - a_int[1:]
+        rows = [np.eye(n)[0]]                                               # C A^i, i = 0..N
+        for _ in range(horizon):
+            rows.append(rows[-1] @ self._a)
+        self.h = float(rows[horizon - nk] @ b)
+        size = max(abs(float(row @ b)) for row in rows[: horizon - nk + 1])
+        if abs(weight + self.h) <= 1e-9 * (abs(weight) + size):
+            raise ValueError("weight + h is zero: change the horizon or the weight.")
+        self._divisor = weight + self.h
+        self._row, self._innovation = rows[horizon], float(rows[horizon - 1] @ self._gamma)
+        self._past = np.array([rows[horizon - i] @ b for i in range(1, nk)])
+        self.nk, self.u_min, self.u_max = nk, float(u_min), float(u_max)
+
+        def divide(num: np.ndarray, den: np.ndarray, steps: int) -> tuple[np.ndarray, np.ndarray]:
+            """``num / den = quotient + q^-steps remainder / den``."""
+            rest = np.append(num, np.zeros(max(steps + den.size - 1 - num.size, 0)))
+            quotient = np.zeros(steps)
+            for i in range(steps):
+                quotient[i] = rest[i]
+                rest[i : i + den.size] -= quotient[i] * den
+            return quotient, rest[steps:]
+
+        e, f = divide(c, a_int, horizon)
+        _, past = divide(np.convolve(e, b), c, horizon - nk + 1)
+        moves = np.append(self._divisor * c, np.zeros(max(past.size + 1 - c.size, 0)))
+        moves[1 : past.size + 1] += past
+        self.r_poly = np.convolve(moves, [1.0, -1.0]) / self._divisor
+        self.s_poly, self.t_poly = f / self._divisor, c / self._divisor
+        self._c = c
+        _, tail = divide(b, a_int, horizon - nk)
+        characteristic = weight * a_int
+        tail = np.append(tail, np.zeros(max(a_int.size - tail.size, 0)))
+        characteristic = np.append(characteristic, np.zeros(tail.size - characteristic.size)) + tail
+        self.poles = np.roots(characteristic)
+        self.reset()
+
+    def reset(self, u0: float = 0.0, y0: float = 0.0) -> None:
+        """Start at rest with output ``y0`` and the input ``u0`` already applied."""
+        n = self._b.size
+        # Rest of the innovation form with y = y0 and no moves: x_i = -(a_{i+1} + ... + a_n) y0.
+        a_int = -self._a[:, 0]
+        self._x = np.array([1.0 if i == 0 else -np.sum(a_int[i:]) for i in range(n)]) * y0
+        self._moves = np.zeros(self.nk)                                     # du(k-nk+1), ..., du(k)
+        self._u_prev = float(u0)
+
+    def step(self, y: float, r: float) -> float:
+        """Control ``u(k)`` for the measured ``y(k)``; ``r`` is the reference wanted at ``k + nk``."""
+        innovation = y - self._x[0]
+        free = self._row @ self._x + self._innovation * innovation + self._past @ self._moves[1:]
+        u = min(max(self._u_prev + (r - free) / self._divisor, self.u_min), self.u_max)
+        self._moves = np.append(self._moves[1:], u - self._u_prev)
+        self._x = self._a @ self._x + self._b * self._moves[0] + self._gamma * innovation
+        self._u_prev = u
+        return u
+
+    def rst(self, ts: float = 1.0) -> RstController:
+        """The same controller as an :class:`~control_algorithms.embedded.RstController`, which generates C code."""
+        return RstController(self.r_poly, self.s_poly, self.t_poly, self.u_min, self.u_max, ts, ao_poly=self._c)

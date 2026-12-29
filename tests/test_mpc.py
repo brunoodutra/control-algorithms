@@ -9,7 +9,14 @@ from scipy.optimize import nnls
 
 from control_algorithms import plants
 from control_algorithms.lqr import IncrementalLqr, discrete_lqr, finite_horizon_lqr, incremental_model
-from control_algorithms.mpc import ConstrainedMpc, OutputFeedbackMpc, StateSpaceMpc, hildreth_qp, prediction_matrices
+from control_algorithms.mpc import (
+    ConstrainedMpc,
+    OutputFeedbackMpc,
+    StateSpaceMpc,
+    UnrestrictedHorizonController,
+    hildreth_qp,
+    prediction_matrices,
+)
 
 
 def _random_plant(n: int, m: int, p: int, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -408,3 +415,104 @@ def test_a_reused_controller_starts_again(u_min: float) -> None:
     again = OutputFeedbackMpc(a, b, used, 1.0, 0.01)
     for _ in range(5):
         np.testing.assert_allclose(again.step(0.1, 1.0), fresh.step(0.1, 1.0), atol=1e-12)
+
+
+# --- unrestricted horizon (checks of notebooks/mpc/uhpc.ipynb) ---
+
+UHPC_A, UHPC_B, UHPC_C = np.array([1.0, -1.7, 0.75]), np.array([0.03, 0.02]), np.array([1.0, -0.7, 0.1])
+
+
+def _uhpc_run(controller: object, nk: int, n_sim: int = 150, load: float = 0.0, noise: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """Loop with the plant as a difference equation; works for the class and for its RST form."""
+    e = noise * np.random.default_rng(0).standard_normal(n_sim)
+    y, u = np.zeros(n_sim), np.zeros(n_sim)
+    for k in range(n_sim):
+        y[k] = -sum(UHPC_A[i] * y[k - i] for i in (1, 2) if k >= i) + e[k]
+        y[k] += sum(UHPC_B[i] * (u[k - nk - i] + load * (k - nk - i > 60)) for i in (0, 1) if k >= nk + i)
+        rst = not isinstance(controller, UnrestrictedHorizonController)
+        u[k] = controller.step(1.0, y[k]) if rst else controller.step(y[k], 1.0)  # type: ignore[attr-defined]
+    return y, u
+
+
+@pytest.mark.parametrize("nk, horizon", [(1, 1), (1, 6), (3, 3), (3, 8), (4, 30)])
+def test_uhpc_rst_form_and_closed_loop_poles(nk: int, horizon: int) -> None:
+    uhpc = UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, nk, horizon, 0.05)
+    ar = np.convolve(UHPC_A, uhpc.r_poly)
+    bs = np.convolve(np.append(np.zeros(nk), UHPC_B), uhpc.s_poly)
+    size = max(ar.size, bs.size)
+    loop = np.append(ar, np.zeros(size - ar.size)) + np.append(bs, np.zeros(size - bs.size))
+    expected = np.convolve(np.poly(uhpc.poles), UHPC_C)
+    expected = np.append(expected, np.zeros(max(size - expected.size, 0)))
+    np.testing.assert_allclose(np.append(loop, np.zeros(expected.size - size)), expected, atol=1e-9)
+    if np.max(np.abs(uhpc.poles)) < 1.0:
+        y, u = _uhpc_run(uhpc, nk, load=0.3, noise=0.01)
+        y_rst, u_rst = _uhpc_run(uhpc.rst(), nk, load=0.3, noise=0.01)
+        np.testing.assert_allclose(u, u_rst, atol=1e-9)
+        np.testing.assert_allclose(y, y_rst, atol=1e-9)
+
+
+def test_uhpc_clipping_agrees_with_the_rst_form_and_leaves_no_offset() -> None:
+    limits = (0.0, 1.05)
+    uhpc = UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, 3, 6, 0.05, *limits)
+    y, u = _uhpc_run(uhpc, 3, 400, load=0.3)
+    _, u_rst = _uhpc_run(uhpc.rst(), 3, 400, load=0.3)
+    np.testing.assert_allclose(u, u_rst, atol=1e-9)
+    assert np.max(u) == limits[1] and abs(y[-1] - 1.0) < 1e-6
+
+
+def test_uhpc_is_mpc_with_one_move_and_one_point() -> None:
+    a, b, c = _plant("drone")
+    den = np.poly(a)
+    num = np.array([(c @ b).item(), (c @ a @ b).item() + den[1] * (c @ b).item()])
+    n_p, weight = 6, 0.2
+    uhpc = UnrestrictedHorizonController(den, num, np.array([1.0]), 1, n_p, weight)
+    a_aug, b_aug = incremental_model(a, b, c)
+    f, phi = prediction_matrices(a_aug, b_aug, np.array([[0.0, 0.0, 1.0]]), n_p, 1)
+    gain = phi[-1:] * f[-1:] / (phi[-1:] ** 2 + weight * uhpc.h)
+    poles = np.linalg.eigvals(a_aug - b_aug @ gain)
+    np.testing.assert_allclose(np.poly(uhpc.poles), np.poly(poles), atol=1e-9)
+
+
+def test_uhpc_long_horizon_keeps_the_plant_poles() -> None:
+    weight, static_gain = 0.5, np.sum(UHPC_B) / np.sum(UHPC_A)
+    uhpc = UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, 2, 400, weight)
+    expected = np.append(np.roots(UHPC_A), weight / (weight + static_gain))
+    np.testing.assert_allclose(np.poly(uhpc.poles), np.poly(expected), atol=1e-9)
+
+
+def test_uhpc_at_the_delay_is_minimum_variance() -> None:
+    uhpc = UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, 1, 1, 0.0)
+    e = np.random.default_rng(3).standard_normal(300)
+    d = np.zeros(300)                                               # C e / (A (1 - q^-1))
+    a_int = np.convolve(UHPC_A, [1.0, -1.0])
+    for k in range(300):
+        d[k] = sum(UHPC_C[i] * e[k - i] for i in range(3) if k >= i) - sum(a_int[i] * d[k - i] for i in range(1, 4) if k >= i)
+    y, u, x = np.zeros(300), np.zeros(300), np.zeros(300)
+    for k in range(300):
+        x[k] = -sum(UHPC_A[i] * x[k - i] for i in (1, 2) if k >= i) + sum(UHPC_B[i] * u[k - 1 - i] for i in (0, 1) if k >= 1 + i)
+        y[k] = x[k] + d[k]
+        u[k] = uhpc.step(y[k], 0.0)
+    np.testing.assert_allclose(y[50:], e[50:], atol=1e-6)
+
+
+def test_uhpc_reset_starts_at_rest() -> None:
+    uhpc = UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, 3, 8, 0.05)
+    uhpc.reset(u0=0.7, y0=2.0)
+    for _ in range(5):
+        assert abs(uhpc.step(2.0, 2.0) - 0.7) < 1e-9
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"horizon": 1}, {"nk": 0}, {"c": np.array([1.0, -1.2])}, {"a": np.array([2.0, 1.0])}, {"u_min": 1.0, "u_max": 0.0}],
+)
+def test_uhpc_rejects_invalid_designs(change: dict[str, object]) -> None:
+    arguments: dict[str, object] = {"a": UHPC_A, "b": UHPC_B, "c": UHPC_C, "nk": 2, "horizon": 5, "weight": 0.1}
+    with pytest.raises(ValueError):
+        UnrestrictedHorizonController(**(arguments | change))  # type: ignore[arg-type]
+
+
+def test_uhpc_rejects_a_weight_that_cancels_the_step_response() -> None:
+    h = UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, 2, 5, 0.1).h
+    with pytest.raises(ValueError, match="zero"):
+        UnrestrictedHorizonController(UHPC_A, UHPC_B, UHPC_C, 2, 5, -h)
