@@ -297,6 +297,19 @@ def test_constrained_mpc_rejects_invalid_limits(limits: dict[str, float]) -> Non
         ConstrainedMpc(*_plant("drone"), 10, 3, 1.0, 0.1, **limits)
 
 
+def test_input_range_that_excludes_zero() -> None:
+    a, b, c = _plant("drone")
+    mpc = ConstrainedMpc(a, b, c, 20, 8, 1.0, 0.1, -0.2, 0.2, u_min=1.0, u_max=5.0)
+    for u0 in (1.0, 2.0):
+        mpc.reset(u0=u0)
+        x, u_prev = np.zeros(2), u0
+        for _ in range(100):
+            u = mpc.step(x, 3.0)
+            assert 1.0 <= u[0] <= 5.0 and abs(u[0] - u_prev) <= 0.2 + 1e-12
+            x, u_prev = a @ x + b @ u, u[0]
+        assert abs((c @ x).item() - 3.0) < 1e-3
+
+
 def test_constrained_mpc_rejects_an_initial_input_outside_the_limits() -> None:
     mpc = ConstrainedMpc(*_plant("drone"), 10, 3, 1.0, 0.1, u_max=1.0)
     with pytest.raises(ValueError):

@@ -304,7 +304,12 @@ class ConstrainedMpc:
     (``slack_weight=np.inf`` makes them hard).
 
     The applied move is always clipped to the move and input limits, so an
-    unfinished optimization cannot violate them.
+    unfinished optimization cannot violate them. Convergence is slow when ``r`` is
+    small, more so with several inputs: ``max_sweeps`` may not be enough, so check
+    ``solution.converged``.
+
+    The loop starts at rest with the allowed input closest to zero; use
+    :meth:`reset` for another starting point.
 
     Parameters
     ----------
@@ -371,7 +376,7 @@ class ConstrainedMpc:
         self._p = self._m @ self._h_inv_mt
         self._p += np.diag(np.concatenate([inverse_weight[self._use_high], inverse_weight[self._use_low]]))
         self._gain = np.linalg.solve(h, phi.T @ np.kron(np.eye(n_p), _matrix(q, (p, p), "q")))
-        self.reset()
+        self.reset(u0=np.clip(0.0, self.u_min, self.u_max))
 
     def _bounds(self, u_prev: np.ndarray, y_free: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Limits on ``[dU; u(k+1..k+n_c-1) - u(k-1); Phi dU]``; the first move carries both of its limits."""
