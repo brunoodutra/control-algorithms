@@ -11,6 +11,11 @@ has an explicit minimum. Only the first move is applied and the problem is
 solved again at the next sample, which without constraints is the constant law
 ``du(k) = K_r R_s - K xi(k)`` run by :class:`StateSpaceMpc`.
 
+Notebook ``mpc/constrained_mpc_hildreth.ipynb``: limits on the moves, the inputs
+and the outputs are linear in ``dU``, so each sample solves a quadratic program.
+:func:`hildreth_qp` solves it through its dual, one multiplier at a time, and
+:class:`ConstrainedMpc` runs the loop.
+
 Conventions: ``A (n, n)``, ``B (n, m)``, ``C (p, n)``, output weight ``Q (p, p)``,
 move weight ``R (m, m)``. Stacked vectors go sample by sample.
 """
@@ -23,7 +28,7 @@ import numpy as np
 
 from control_algorithms.lqr import incremental_model
 
-__all__ = ["StateSpaceMpc", "prediction_matrices"]
+__all__ = ["ConstrainedMpc", "QpSolution", "StateSpaceMpc", "hildreth_qp", "prediction_matrices"]
 
 
 def _matrix(x: np.ndarray | float, shape: tuple[int, int] | None, name: str) -> np.ndarray:
@@ -31,6 +36,16 @@ def _matrix(x: np.ndarray | float, shape: tuple[int, int] | None, name: str) -> 
     if shape is not None and out.shape != shape:
         raise ValueError(f"{name} must have shape {shape}, got {out.shape}.")
     return out
+
+
+def _stack_reference(r: np.ndarray | float, n_p: int, p: int) -> np.ndarray:
+    """``[r(k+1); ...; r(k+n_p)]`` from one held value or from the known future."""
+    r = np.asarray(r, dtype=float)
+    if r.ndim <= 1 and r.size == p:
+        return np.tile(r.ravel(), n_p)
+    if r.shape == (n_p, p) or (p == 1 and r.shape == (n_p,)):
+        return r.ravel()
+    raise ValueError(f"r must have shape ({p},) or ({n_p}, {p}), got {r.shape}.")
 
 
 def prediction_matrices(
@@ -188,15 +203,208 @@ class StateSpaceMpc:
             ``u(k)``.
         """
         p, n = self.c.shape
-        x, r = np.asarray(x, dtype=float).reshape(n), np.asarray(r, dtype=float)
-        if r.ndim <= 1 and r.size == p:
-            stacked = np.tile(r.ravel(), self.n_p)
-        elif r.shape == (self.n_p, p) or (p == 1 and r.shape == (self.n_p,)):
-            stacked = r.ravel()
-        else:
-            raise ValueError(f"r must have shape ({p},) or ({self.n_p}, {p}), got {r.shape}.")
+        x, stacked = np.asarray(x, dtype=float).reshape(n), _stack_reference(r, self.n_p, p)
         xi = np.concatenate([x - self._x_prev, self.c @ x])
         du = self.k_ref @ stacked - self.k_gain @ xi
+        self._u_prev = np.clip(self._u_prev + du, self.u_min, self.u_max)
+        self._x_prev = x.copy()
+        return self._u_prev.copy()
+
+
+@dataclass(frozen=True)
+class QpSolution:
+    """Result of :func:`hildreth_qp`.
+
+    Attributes
+    ----------
+    x : np.ndarray, shape (n,)
+        Minimizer. If ``converged`` is false it may violate the constraints.
+    multipliers : np.ndarray, shape (q,)
+        Lagrange multipliers, zero for inactive constraints.
+    sweeps : int
+        Passes over all the multipliers; zero if no constraint is active.
+    converged : bool
+        Whether the optimality conditions hold within the tolerance. False means
+        too few sweeps, or constraints that no ``x`` can satisfy.
+    """
+
+    x: np.ndarray
+    multipliers: np.ndarray
+    sweeps: int
+    converged: bool
+
+
+def _hildreth_dual(p: np.ndarray, d: np.ndarray, max_sweeps: int, tol: float) -> tuple[np.ndarray, int, bool]:
+    """Minimize ``0.5 l' P l + d' l`` over ``l >= 0``, one entry at a time."""
+    multipliers = np.zeros(d.size)
+    if d.size == 0 or np.min(d) >= -tol:
+        return multipliers, 0, True
+    diagonal = np.diag(p)
+    for sweep in range(1, max_sweeps + 1):
+        for i in range(d.size):
+            multipliers[i] = max(0.0, multipliers[i] - (p[i] @ multipliers + d[i]) / diagonal[i])
+        margin = p @ multipliers + d                                     # gamma - M x (plus the slack)
+        scale = 1.0 + np.max(multipliers)
+        if np.min(margin) >= -tol and np.max(np.abs(multipliers * margin)) <= tol * scale:
+            return multipliers, sweep, True
+    return multipliers, max_sweeps, False
+
+
+def hildreth_qp(
+    h: np.ndarray,
+    f: np.ndarray,
+    m: np.ndarray,
+    gamma: np.ndarray,
+    slack_weight: np.ndarray | float = np.inf,
+    max_sweeps: int = 5000,
+    tol: float = 1e-9,
+) -> QpSolution:
+    """Minimize ``0.5 x' H x + f' x`` subject to ``M x <= gamma`` by Hildreth's method.
+
+    Parameters
+    ----------
+    h : np.ndarray, shape (n, n)
+        Symmetric positive definite.
+    f : np.ndarray, shape (n,)
+    m : np.ndarray, shape (q, n)
+        No row may be zero.
+    gamma : np.ndarray, shape (q,)
+    slack_weight : float or np.ndarray, shape (q,)
+        ``inf`` keeps a row as it is. A finite ``w`` softens it to
+        ``M x <= gamma + e`` and adds ``0.5 w e^2`` to the cost.
+    max_sweeps : int
+    tol : float
+        Largest violation accepted, and scale of the complementarity test.
+    """
+    h = np.atleast_2d(np.asarray(h, dtype=float))
+    f, gamma = np.asarray(f, dtype=float).ravel(), np.asarray(gamma, dtype=float).ravel()
+    m = _matrix(m, (gamma.size, f.size), "m")
+    h = _matrix(h, (f.size, f.size), "h")
+    if not np.allclose(h, h.T) or np.min(np.linalg.eigvalsh(h)) <= 0.0:
+        raise ValueError("h must be symmetric positive definite.")
+    if np.any(np.max(np.abs(m), axis=1) == 0.0):
+        raise ValueError("m has a zero row.")
+    weight = np.broadcast_to(np.asarray(slack_weight, dtype=float), gamma.shape)
+    if np.any(weight <= 0.0):
+        raise ValueError("slack_weight must be positive.")
+    x_free, h_inv_mt = -np.linalg.solve(h, f), np.linalg.solve(h, m.T)
+    p = m @ h_inv_mt + np.diag(1.0 / weight)
+    multipliers, sweeps, converged = _hildreth_dual(p, gamma - m @ x_free, max_sweeps, tol)
+    return QpSolution(x_free - h_inv_mt @ multipliers, multipliers, sweeps, converged)
+
+
+class ConstrainedMpc:
+    """MPC with limits on moves, inputs and outputs, solved by Hildreth's method.
+
+    At each sample, minimizes the cost of :class:`StateSpaceMpc` subject to
+    ``du_min <= du(k+i) <= du_max`` and ``u_min <= u(k+i) <= u_max`` for the
+    ``n_c`` free moves and ``y_min <= y(k+i) <= y_max`` for the ``n_p`` predicted
+    outputs. The output limits are soft: exceeding them by ``e`` costs
+    ``slack_weight * e^2``, which keeps the problem solvable after a disturbance
+    (``slack_weight=np.inf`` makes them hard).
+
+    The applied move is always clipped to the move and input limits, so an
+    unfinished optimization cannot violate them.
+
+    Parameters
+    ----------
+    a, b, c, n_p, n_c, q, r
+        As in :meth:`StateSpaceMpc.design`.
+    du_min, du_max, u_min, u_max : float or np.ndarray, shape (m,)
+        ``du_min <= 0 <= du_max``. Infinite limits are ignored.
+    y_min, y_max : float or np.ndarray, shape (p,)
+    slack_weight : float
+    max_sweeps, tol
+        As in :func:`hildreth_qp`.
+
+    Attributes
+    ----------
+    unconstrained : StateSpaceMpc
+        The same design without limits (gains, poles, prediction matrices).
+    solution : QpSolution or None
+        Optimization of the last :meth:`step`; ``solution.converged`` should be
+        monitored.
+    """
+
+    def __init__(
+        self,
+        a: np.ndarray,
+        b: np.ndarray,
+        c: np.ndarray,
+        n_p: int,
+        n_c: int,
+        q: np.ndarray | float,
+        r: np.ndarray | float,
+        du_min: float | np.ndarray = -np.inf,
+        du_max: float | np.ndarray = np.inf,
+        u_min: float | np.ndarray = -np.inf,
+        u_max: float | np.ndarray = np.inf,
+        y_min: float | np.ndarray = -np.inf,
+        y_max: float | np.ndarray = np.inf,
+        slack_weight: float = 100.0,
+        max_sweeps: int = 1000,
+        tol: float = 1e-6,
+    ) -> None:
+        self.unconstrained = StateSpaceMpc.design(a, b, c, n_p, n_c, q, r)
+        phi, h = self.unconstrained.phi, self.unconstrained.hessian
+        p, m = self.unconstrained.c.shape[0], self.unconstrained.k_gain.shape[0]
+        self.n_c, self.max_sweeps, self.tol = n_c, max_sweeps, tol
+        self.du_min, self.du_max, self.u_min, self.u_max = (
+            np.broadcast_to(np.asarray(v, dtype=float).ravel(), (m,)).copy() for v in (du_min, du_max, u_min, u_max)
+        )
+        y_min, y_max = (np.broadcast_to(np.asarray(v, dtype=float).ravel(), (p,)) for v in (y_min, y_max))
+        if np.any(self.du_min > 0.0) or np.any(self.du_max < 0.0):
+            raise ValueError("the move limits must satisfy du_min <= 0 <= du_max.")
+        if np.any(self.u_min > self.u_max) or np.any(y_min > y_max):
+            raise ValueError("a lower limit is above the upper limit.")
+        if not slack_weight > 0.0:
+            raise ValueError("slack_weight must be positive.")
+        self._y_low, self._y_high = np.tile(y_min, n_p), np.tile(y_max, n_p)
+        cumulative = np.kron(np.tril(np.ones((n_c, n_c))), np.eye(m))[m:]        # u(k+1), ..., u(k+n_c-1)
+        rows = np.vstack([np.eye(m * n_c), cumulative, phi])
+        low, high = self._bounds(np.zeros(m), np.zeros(p * n_p))
+        self._use_high = np.isfinite(high) & np.any(rows != 0.0, axis=1)
+        self._use_low = np.isfinite(low) & np.any(rows != 0.0, axis=1)
+        self._m = np.vstack([rows[self._use_high], -rows[self._use_low]])
+        inverse_weight = np.concatenate([np.zeros(m * (2 * n_c - 1)), np.full(p * n_p, 1.0 / slack_weight)])
+        self._h_inv_mt = np.linalg.solve(h, self._m.T)
+        self._p = self._m @ self._h_inv_mt
+        self._p += np.diag(np.concatenate([inverse_weight[self._use_high], inverse_weight[self._use_low]]))
+        self._gain = np.linalg.solve(h, phi.T @ np.kron(np.eye(n_p), _matrix(q, (p, p), "q")))
+        self.reset()
+
+    def _bounds(self, u_prev: np.ndarray, y_free: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Limits on ``[dU; u(k+1..k+n_c-1) - u(k-1); Phi dU]``; the first move carries both of its limits."""
+        n_c = self.n_c
+        low = [np.maximum(self.du_min, self.u_min - u_prev), np.tile(self.du_min, n_c - 1)]
+        high = [np.minimum(self.du_max, self.u_max - u_prev), np.tile(self.du_max, n_c - 1)]
+        low += [np.tile(self.u_min - u_prev, n_c - 1), self._y_low - y_free]
+        high += [np.tile(self.u_max - u_prev, n_c - 1), self._y_high - y_free]
+        return np.concatenate(low), np.concatenate(high)
+
+    def reset(self, x0: np.ndarray | None = None, u0: np.ndarray | float = 0.0) -> None:
+        """Start from state ``x0`` (zeros by default) with the input ``u0``, inside its limits, already applied."""
+        m, n = self.u_min.size, self.unconstrained.c.shape[1]
+        self._x_prev = np.zeros(n) if x0 is None else np.array(x0, dtype=float).reshape(n)
+        self._u_prev = np.broadcast_to(np.asarray(u0, dtype=float).ravel(), (m,)).copy()
+        if np.any(self._u_prev < self.u_min) or np.any(self._u_prev > self.u_max):
+            raise ValueError("u0 is outside the input limits.")
+        self.solution: QpSolution | None = None
+
+    def step(self, x: np.ndarray, r: np.ndarray | float) -> np.ndarray:
+        """Control ``u(k)``, shape (m,), for the measured state; ``r`` as in :meth:`StateSpaceMpc.step`."""
+        base = self.unconstrained
+        p, n = base.c.shape
+        x = np.asarray(x, dtype=float).reshape(n)
+        y_free = base.f @ np.concatenate([x - self._x_prev, base.c @ x])
+        moves = self._gain @ (_stack_reference(r, base.n_p, p) - y_free)
+        low, high = self._bounds(self._u_prev, y_free)
+        gamma = np.concatenate([high[self._use_high], -low[self._use_low]])
+        multipliers, sweeps, converged = _hildreth_dual(self._p, gamma - self._m @ moves, self.max_sweeps, self.tol)
+        moves = moves - self._h_inv_mt @ multipliers
+        self.solution = QpSolution(moves, multipliers, sweeps, converged)
+        m = self.u_min.size
+        du = np.clip(moves[:m], low[:m], high[:m])
         self._u_prev = np.clip(self._u_prev + du, self.u_min, self.u_max)
         self._x_prev = x.copy()
         return self._u_prev.copy()
