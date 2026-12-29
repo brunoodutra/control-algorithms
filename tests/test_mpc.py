@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from scipy.linalg import solve_discrete_are
 from scipy.optimize import nnls
 
 from control_algorithms import plants
 from control_algorithms.lqr import IncrementalLqr, discrete_lqr, finite_horizon_lqr, incremental_model
-from control_algorithms.mpc import ConstrainedMpc, StateSpaceMpc, hildreth_qp, prediction_matrices
+from control_algorithms.mpc import ConstrainedMpc, OutputFeedbackMpc, StateSpaceMpc, hildreth_qp, prediction_matrices
 
 
 def _random_plant(n: int, m: int, p: int, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -314,3 +315,80 @@ def test_constrained_mpc_rejects_an_initial_input_outside_the_limits() -> None:
     mpc = ConstrainedMpc(*_plant("drone"), 10, 3, 1.0, 0.1, u_max=1.0)
     with pytest.raises(ValueError):
         mpc.reset(u0=2.0)
+
+
+# --- output feedback (checks of notebooks/mpc/mpc_kalman_mimo.ipynb) ---
+
+SQUARE_OR_WIDE = ["drone", "quanser", "wide"]
+
+
+def _limited(name: str) -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ConstrainedMpc]:
+    a, b, c = _plant(name)
+    m, p = b.shape[1], c.shape[0]
+    return (a, b, c), ConstrainedMpc(a, b, c, 20, 4, np.eye(p), 0.1 * np.eye(m), -0.1, 0.1, -5.0, 5.0)
+
+
+@pytest.mark.parametrize("name", SQUARE_OR_WIDE)
+def test_exact_start_without_noise_equals_state_feedback(name: str) -> None:
+    (a, b, c), controller = _limited(name)
+    _, reference = _limited(name)
+    loop = OutputFeedbackMpc(a, b, controller, 1.0, 0.01)
+    x, r, active = np.zeros(a.shape[0]), np.full(c.shape[0], 0.5), 0
+    for _ in range(30):
+        u = loop.step(c @ x, r)
+        np.testing.assert_allclose(u, reference.step(x, r), atol=1e-8)
+        assert controller.solution is not None
+        active += controller.solution.sweeps > 0
+        x = a @ x + b @ u
+    assert active > 0
+
+
+@pytest.mark.parametrize("name", SQUARE_OR_WIDE)
+def test_no_offset_with_load_and_wrong_plant_gain(name: str) -> None:
+    (a, b, c), controller = _limited(name)
+    m, p = b.shape[1], c.shape[0]
+    loop = OutputFeedbackMpc(a, b, controller, 1.0, 0.01)
+    true_b = b * np.linspace(1.2, 0.8, m)
+    x, r = np.zeros(a.shape[0]), np.linspace(0.2, 0.3, p)
+    for _ in range(1500):
+        x = a @ x + true_b @ (loop.step(c @ x, r) + 0.2)
+    np.testing.assert_allclose(c @ x, r, atol=1e-6)
+
+
+@pytest.mark.parametrize("name", SQUARE_OR_WIDE)
+def test_filter_gain_and_poles(name: str) -> None:
+    (a, b, c), controller = _limited(name)
+    m, p = b.shape[1], c.shape[0]
+    n = a.shape[0]
+    q, r = np.diag(np.arange(1.0, m + 1)), 0.1 * np.eye(p)
+    loop = OutputFeedbackMpc(a, b, controller, q, r)
+    a_aug, b_aug = incremental_model(a, b, c)
+    c_aug = np.hstack([np.zeros((p, n)), np.eye(p)])
+    cov = solve_discrete_are(a_aug.T, c_aug.T, b_aug @ q @ b_aug.T, r)
+    gain = np.linalg.solve(c_aug @ cov @ c_aug.T + r, c_aug @ cov).T
+    np.testing.assert_allclose(loop.kalman_gain, gain, atol=1e-6)
+    assert np.max(np.abs(loop.observer_poles)) < 1.0
+
+
+def test_reset_starts_at_rest_on_the_reference() -> None:
+    (a, b, c), controller = _limited("quanser")
+    loop = OutputFeedbackMpc(a, b, controller, 1.0, 0.01)
+    x = np.array([0.3, 0.2, 0.0, 0.0])                              # any angle is an equilibrium of this plant
+    loop.reset(y0=c @ x)
+    np.testing.assert_allclose(loop.step(c @ x, c @ x), 0.0, atol=1e-10)
+
+
+def test_unconstrained_controller_is_accepted_and_bad_covariances_rejected() -> None:
+    a, b, c = _plant("quanser")
+    free = StateSpaceMpc.design(a, b, c, 20, 4, np.eye(2), 0.1 * np.eye(2))
+    loop = OutputFeedbackMpc(a, b, free, 1.0, 0.01)
+    assert loop.step(np.zeros(2), np.ones(2)).shape == (2,)
+    for q, r in ((0.0, 1.0), (1.0, -1.0), (np.ones((2, 2)), 1.0)):
+        with pytest.raises(ValueError):
+            OutputFeedbackMpc(a, b, free, q, r)
+
+
+def test_more_outputs_than_inputs_is_rejected() -> None:
+    (a, b, _), controller = _limited("tall")
+    with pytest.raises(ValueError, match="more outputs"):
+        OutputFeedbackMpc(a, b, controller, 1.0, 0.01)

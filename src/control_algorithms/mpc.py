@@ -16,6 +16,10 @@ and the outputs are linear in ``dU``, so each sample solves a quadratic program.
 :func:`hildreth_qp` solves it through its dual, one multiplier at a time, and
 :class:`ConstrainedMpc` runs the loop.
 
+Notebook ``mpc/mpc_kalman_mimo.ipynb``: when only noisy outputs are measured,
+:class:`OutputFeedbackMpc` estimates ``xi`` with a stationary Kalman filter
+written on the incremental model, which removes constant loads without offset.
+
 Conventions: ``A (n, n)``, ``B (n, m)``, ``C (p, n)``, output weight ``Q (p, p)``,
 move weight ``R (m, m)``. Stacked vectors go sample by sample.
 """
@@ -26,9 +30,10 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from control_algorithms.kalman import steady_state_kalman_gain
 from control_algorithms.lqr import incremental_model
 
-__all__ = ["ConstrainedMpc", "QpSolution", "StateSpaceMpc", "hildreth_qp", "prediction_matrices"]
+__all__ = ["ConstrainedMpc", "OutputFeedbackMpc", "QpSolution", "StateSpaceMpc", "hildreth_qp", "prediction_matrices"]
 
 
 def _matrix(x: np.ndarray | float, shape: tuple[int, int] | None, name: str) -> np.ndarray:
@@ -202,12 +207,14 @@ class StateSpaceMpc:
         np.ndarray, shape (m,)
             ``u(k)``.
         """
-        p, n = self.c.shape
-        x, stacked = np.asarray(x, dtype=float).reshape(n), _stack_reference(r, self.n_p, p)
-        xi = np.concatenate([x - self._x_prev, self.c @ x])
-        du = self.k_ref @ stacked - self.k_gain @ xi
-        self._u_prev = np.clip(self._u_prev + du, self.u_min, self.u_max)
+        x = np.asarray(x, dtype=float).reshape(self.c.shape[1])
+        u = self._step_incremental(np.concatenate([x - self._x_prev, self.c @ x]), r)
         self._x_prev = x.copy()
+        return u
+
+    def _step_incremental(self, xi: np.ndarray, r: np.ndarray | float) -> np.ndarray:
+        du = self.k_ref @ _stack_reference(r, self.n_p, self.c.shape[0]) - self.k_gain @ xi
+        self._u_prev = np.clip(self._u_prev + du, self.u_min, self.u_max)
         return self._u_prev.copy()
 
 
@@ -398,11 +405,16 @@ class ConstrainedMpc:
 
     def step(self, x: np.ndarray, r: np.ndarray | float) -> np.ndarray:
         """Control ``u(k)``, shape (m,), for the measured state; ``r`` as in :meth:`StateSpaceMpc.step`."""
+        c = self.unconstrained.c
+        x = np.asarray(x, dtype=float).reshape(c.shape[1])
+        u = self._step_incremental(np.concatenate([x - self._x_prev, c @ x]), r)
+        self._x_prev = x.copy()
+        return u
+
+    def _step_incremental(self, xi: np.ndarray, r: np.ndarray | float) -> np.ndarray:
         base = self.unconstrained
-        p, n = base.c.shape
-        x = np.asarray(x, dtype=float).reshape(n)
-        y_free = base.f @ np.concatenate([x - self._x_prev, base.c @ x])
-        moves = self._gain @ (_stack_reference(r, base.n_p, p) - y_free)
+        y_free = base.f @ xi
+        moves = self._gain @ (_stack_reference(r, base.n_p, base.c.shape[0]) - y_free)
         low, high = self._bounds(self._u_prev, y_free)
         gamma = np.concatenate([high[self._use_high], -low[self._use_low]])
         multipliers, sweeps, converged = _hildreth_dual(self._p, gamma - self._m @ moves, self.max_sweeps, self.tol)
@@ -411,5 +423,81 @@ class ConstrainedMpc:
         m = self.u_min.size
         du = np.clip(moves[:m], low[:m], high[:m])
         self._u_prev = np.clip(self._u_prev + du, self.u_min, self.u_max)
-        self._x_prev = x.copy()
         return self._u_prev.copy()
+
+
+class OutputFeedbackMpc:
+    """MPC driven by noisy outputs: a stationary Kalman filter estimates ``xi = [dx; y]``.
+
+    The model is ``xi(k+1) = A_a xi(k) + B_a [du(k) + w(k)]``, ``y_m(k) = C_a xi(k) + v(k)``:
+    ``w`` is the change of an unknown load at the plant input, and ``v`` the sensor
+    noise. Because the load enters only through its changes, a constant one leaves
+    no offset. The filter is told the move really applied, after the limits.
+
+    Parameters
+    ----------
+    a, b : np.ndarray, shapes (n, n) and (n, m)
+        At least as many inputs as outputs.
+    controller : StateSpaceMpc or ConstrainedMpc
+        Designed for the same plant. It is driven by this object; do not call its
+        ``step`` directly.
+    q_load : float or np.ndarray, shape (m, m)
+        Covariance of ``w``, positive definite. Larger means a faster filter that
+        passes more noise to the input.
+    r_noise : float or np.ndarray, shape (p, p)
+        Covariance of ``v``. A scalar means that value times the identity.
+
+    Attributes
+    ----------
+    xi : np.ndarray, shape (n + p,)
+        Estimate used by the last :meth:`step`.
+    kalman_gain : np.ndarray, shape (n + p, p)
+    observer_poles : np.ndarray
+        Eigenvalues of the estimation error; together with the poles of the
+        controller they are the poles of the loop while no limit is active.
+    """
+
+    def __init__(
+        self,
+        a: np.ndarray,
+        b: np.ndarray,
+        controller: StateSpaceMpc | ConstrainedMpc,
+        q_load: np.ndarray | float,
+        r_noise: np.ndarray | float,
+    ) -> None:
+        self.controller = controller
+        c = controller.c if isinstance(controller, StateSpaceMpc) else controller.unconstrained.c
+        p, n = c.shape
+        self._a, self._b = incremental_model(a, b, c)
+        self._c = np.hstack([np.zeros((p, n)), np.eye(p)])
+        m = self._b.shape[1]
+        if p > m:
+            raise ValueError("more outputs than inputs: they cannot all be held without offset.")
+        q_load, r_noise = (
+            np.asarray(v, dtype=float) * np.eye(size) if np.ndim(v) == 0 else _matrix(v, (size, size), name)
+            for v, size, name in ((q_load, m, "q_load"), (r_noise, p, "r_noise"))
+        )
+        for matrix, name in ((q_load, "q_load"), (r_noise, "r_noise")):
+            if not np.allclose(matrix, matrix.T) or np.min(np.linalg.eigvalsh(matrix)) <= 0.0:
+                raise ValueError(f"{name} must be symmetric positive definite.")
+        _, self.kalman_gain, l_gain = steady_state_kalman_gain(self._a, self._c, self._b @ q_load @ self._b.T, r_noise)
+        self.observer_poles = np.linalg.eigvals(self._a - l_gain @ self._c)
+        self.xi = np.zeros(n + p)
+        self._xi_predicted = np.zeros(n + p)
+
+    def reset(self, y0: np.ndarray | float = 0.0, u0: np.ndarray | float = 0.0) -> None:
+        """Start at rest with output ``y0`` and the input ``u0`` already applied."""
+        p, size = self._c.shape
+        self.controller.reset(u0=u0)
+        self._xi_predicted = np.zeros(size)
+        self._xi_predicted[size - p :] = np.asarray(y0, dtype=float)
+        self.xi = self._xi_predicted.copy()
+
+    def step(self, y: np.ndarray | float, r: np.ndarray | float) -> np.ndarray:
+        """Control ``u(k)``, shape (m,), for the measured output; ``r`` as in :meth:`StateSpaceMpc.step`."""
+        y = np.asarray(y, dtype=float).reshape(self._c.shape[0])
+        self.xi = self._xi_predicted + self.kalman_gain @ (y - self._c @ self._xi_predicted)
+        u_prev = self.controller._u_prev
+        u = self.controller._step_incremental(self.xi, r)
+        self._xi_predicted = self._a @ self.xi + self._b @ (u - u_prev)
+        return u
