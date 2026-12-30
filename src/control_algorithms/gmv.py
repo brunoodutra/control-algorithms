@@ -41,8 +41,9 @@ def generalized_minimum_variance(
     nk : int
         Delay in samples, at least 1.
     weight : float
-        Weight of the move in ``phi``. It must have the sign of ``b[0]`` to act as a
-        penalty. Check the attribute ``poles``: a larger weight is not always safer.
+        Weight of the move in ``phi``. Use the sign of the static gain, which is not
+        that of ``b[0]`` when the plant starts the wrong way. Check the attribute
+        ``poles``: a larger weight is not always safer.
     u_min, u_max : float
         Input limits.
     """

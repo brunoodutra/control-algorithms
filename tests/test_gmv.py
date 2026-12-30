@@ -57,6 +57,14 @@ def test_poles() -> None:
     assert radius[0] < 1.0 < radius[1] and radius[2] < 1.0
 
 
+def test_weight_follows_the_static_gain_and_not_b0() -> None:
+    a, b = np.array([1.0, -1.5, 0.56]), np.array([-0.05, 0.11])          # starts down, ends up
+    assert np.max(np.abs(gmv_poles(a, b, 5.0))) < 1.0
+    for weight in (-0.01, -0.1, -1.0, -5.0, -100.0):
+        roots = gmv_poles(a, b, weight)
+        assert np.any((np.abs(roots.imag) < 1e-9) & (roots.real > 1.0))
+
+
 def test_performance_index() -> None:
     noise = 0.5 * np.random.default_rng(1).standard_normal(8000)
     y, _ = simulate(generalized_minimum_variance(A, B, C, NK, 0.0).step, noise)
