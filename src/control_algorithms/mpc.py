@@ -320,6 +320,83 @@ def hildreth_qp(
     return QpSolution(x_free - h_inv_mt @ multipliers, multipliers, sweeps, converged)
 
 
+class _MoveQp:
+    """``min |R_s - Y_free - Phi dU|_Q^2 + |dU|_R^2`` with limits on moves, inputs and outputs.
+
+    Shared by the controllers with a finite number of free moves, whatever model
+    gives the free response. The matrices of the dual are computed once.
+    """
+
+    def __init__(
+        self,
+        phi: np.ndarray,
+        hessian: np.ndarray,
+        q: np.ndarray,
+        m: int,
+        du_min: float | np.ndarray,
+        du_max: float | np.ndarray,
+        u_min: float | np.ndarray,
+        u_max: float | np.ndarray,
+        y_min: float | np.ndarray,
+        y_max: float | np.ndarray,
+        slack_weight: float,
+        max_sweeps: int,
+        tol: float,
+    ) -> None:
+        p = q.shape[0]
+        n_p, n_c = phi.shape[0] // p, phi.shape[1] // m
+        self.n_c, self.max_sweeps, self.tol = n_c, max_sweeps, tol
+        self.du_min, self.du_max, self.u_min, self.u_max = (
+            np.broadcast_to(np.asarray(v, dtype=float).ravel(), (m,)).copy() for v in (du_min, du_max, u_min, u_max)
+        )
+        y_min, y_max = (np.broadcast_to(np.asarray(v, dtype=float).ravel(), (p,)) for v in (y_min, y_max))
+        if np.any(self.du_min > 0.0) or np.any(self.du_max < 0.0):
+            raise ValueError("the move limits must satisfy du_min <= 0 <= du_max.")
+        if np.any(self.u_min > self.u_max) or np.any(y_min > y_max):
+            raise ValueError("a lower limit is above the upper limit.")
+        if not slack_weight > 0.0:
+            raise ValueError("slack_weight must be positive.")
+        self._y_low, self._y_high = np.tile(y_min, n_p), np.tile(y_max, n_p)
+        cumulative = np.kron(np.tril(np.ones((n_c, n_c))), np.eye(m))[m:]        # u(k+1), ..., u(k+n_c-1)
+        rows = np.vstack([np.eye(m * n_c), cumulative, phi])
+        low, high = self._bounds(np.zeros(m), np.zeros(p * n_p))
+        self._use_high = np.isfinite(high) & np.any(rows != 0.0, axis=1)
+        self._use_low = np.isfinite(low) & np.any(rows != 0.0, axis=1)
+        self._m = np.vstack([rows[self._use_high], -rows[self._use_low]])
+        inverse_weight = np.concatenate([np.zeros(m * (2 * n_c - 1)), np.full(p * n_p, 1.0 / slack_weight)])
+        self._h_inv_mt = np.linalg.solve(hessian, self._m.T)
+        self._p = self._m @ self._h_inv_mt
+        self._p += np.diag(np.concatenate([inverse_weight[self._use_high], inverse_weight[self._use_low]]))
+        self._gain = np.linalg.solve(hessian, phi.T @ np.kron(np.eye(n_p), q))
+
+    def _bounds(self, u_prev: np.ndarray, y_free: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Limits on ``[dU; u(k+1..k+n_c-1) - u(k-1); Phi dU]``; the first move carries both of its limits."""
+        n_c = self.n_c
+        low = [np.maximum(self.du_min, self.u_min - u_prev), np.tile(self.du_min, n_c - 1)]
+        high = [np.minimum(self.du_max, self.u_max - u_prev), np.tile(self.du_max, n_c - 1)]
+        low += [np.tile(self.u_min - u_prev, n_c - 1), self._y_low - y_free]
+        high += [np.tile(self.u_max - u_prev, n_c - 1), self._y_high - y_free]
+        return np.concatenate(low), np.concatenate(high)
+
+    def start(self, u0: np.ndarray | float) -> np.ndarray:
+        """``u0`` as a vector, after checking that it is allowed."""
+        u = np.broadcast_to(np.asarray(u0, dtype=float).ravel(), (self.u_min.size,)).copy()
+        if np.any(u < self.u_min) or np.any(u > self.u_max):
+            raise ValueError("u0 is outside the input limits.")
+        return u
+
+    def solve(self, u_prev: np.ndarray, y_free: np.ndarray, reference: np.ndarray) -> tuple[np.ndarray, QpSolution]:
+        """Input ``u(k)``, always inside its limits, and the optimization behind it."""
+        moves = self._gain @ (reference - y_free)
+        low, high = self._bounds(u_prev, y_free)
+        gamma = np.concatenate([high[self._use_high], -low[self._use_low]])
+        multipliers, sweeps, converged = _hildreth_dual(self._p, gamma - self._m @ moves, self.max_sweeps, self.tol)
+        moves = moves - self._h_inv_mt @ multipliers
+        m = self.u_min.size
+        du = np.clip(moves[:m], low[:m], high[:m])
+        return np.clip(u_prev + du, self.u_min, self.u_max), QpSolution(moves, multipliers, sweeps, converged)
+
+
 class ConstrainedMpc:
     """MPC with limits on moves, inputs and outputs, solved by Hildreth's method.
 
@@ -378,49 +455,19 @@ class ConstrainedMpc:
         tol: float = 1e-6,
     ) -> None:
         self.unconstrained = StateSpaceMpc.design(a, b, c, n_p, n_c, q, r)
-        phi, h = self.unconstrained.phi, self.unconstrained.hessian
-        p, m = self.unconstrained.c.shape[0], self.unconstrained.k_gain.shape[0]
-        self.n_c, self.max_sweeps, self.tol = n_c, max_sweeps, tol
-        self.du_min, self.du_max, self.u_min, self.u_max = (
-            np.broadcast_to(np.asarray(v, dtype=float).ravel(), (m,)).copy() for v in (du_min, du_max, u_min, u_max)
+        base, p = self.unconstrained, self.unconstrained.c.shape[0]
+        self._qp = _MoveQp(
+            base.phi, base.hessian, _matrix(q, (p, p), "q"), base.k_gain.shape[0],
+            du_min, du_max, u_min, u_max, y_min, y_max, slack_weight, max_sweeps, tol,
         )
-        y_min, y_max = (np.broadcast_to(np.asarray(v, dtype=float).ravel(), (p,)) for v in (y_min, y_max))
-        if np.any(self.du_min > 0.0) or np.any(self.du_max < 0.0):
-            raise ValueError("the move limits must satisfy du_min <= 0 <= du_max.")
-        if np.any(self.u_min > self.u_max) or np.any(y_min > y_max):
-            raise ValueError("a lower limit is above the upper limit.")
-        if not slack_weight > 0.0:
-            raise ValueError("slack_weight must be positive.")
-        self._y_low, self._y_high = np.tile(y_min, n_p), np.tile(y_max, n_p)
-        cumulative = np.kron(np.tril(np.ones((n_c, n_c))), np.eye(m))[m:]        # u(k+1), ..., u(k+n_c-1)
-        rows = np.vstack([np.eye(m * n_c), cumulative, phi])
-        low, high = self._bounds(np.zeros(m), np.zeros(p * n_p))
-        self._use_high = np.isfinite(high) & np.any(rows != 0.0, axis=1)
-        self._use_low = np.isfinite(low) & np.any(rows != 0.0, axis=1)
-        self._m = np.vstack([rows[self._use_high], -rows[self._use_low]])
-        inverse_weight = np.concatenate([np.zeros(m * (2 * n_c - 1)), np.full(p * n_p, 1.0 / slack_weight)])
-        self._h_inv_mt = np.linalg.solve(h, self._m.T)
-        self._p = self._m @ self._h_inv_mt
-        self._p += np.diag(np.concatenate([inverse_weight[self._use_high], inverse_weight[self._use_low]]))
-        self._gain = np.linalg.solve(h, phi.T @ np.kron(np.eye(n_p), _matrix(q, (p, p), "q")))
+        self.n_c, self.u_min, self.u_max = n_c, self._qp.u_min, self._qp.u_max
         self.reset(u0=np.clip(0.0, self.u_min, self.u_max))
-
-    def _bounds(self, u_prev: np.ndarray, y_free: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Limits on ``[dU; u(k+1..k+n_c-1) - u(k-1); Phi dU]``; the first move carries both of its limits."""
-        n_c = self.n_c
-        low = [np.maximum(self.du_min, self.u_min - u_prev), np.tile(self.du_min, n_c - 1)]
-        high = [np.minimum(self.du_max, self.u_max - u_prev), np.tile(self.du_max, n_c - 1)]
-        low += [np.tile(self.u_min - u_prev, n_c - 1), self._y_low - y_free]
-        high += [np.tile(self.u_max - u_prev, n_c - 1), self._y_high - y_free]
-        return np.concatenate(low), np.concatenate(high)
 
     def reset(self, x0: np.ndarray | None = None, u0: np.ndarray | float = 0.0) -> None:
         """Start from state ``x0`` (zeros by default) with the input ``u0``, inside its limits, already applied."""
-        m, n = self.u_min.size, self.unconstrained.c.shape[1]
+        n = self.unconstrained.c.shape[1]
         self._x_prev = np.zeros(n) if x0 is None else np.array(x0, dtype=float).reshape(n)
-        self._u_prev = np.broadcast_to(np.asarray(u0, dtype=float).ravel(), (m,)).copy()
-        if np.any(self._u_prev < self.u_min) or np.any(self._u_prev > self.u_max):
-            raise ValueError("u0 is outside the input limits.")
+        self._u_prev = self._qp.start(u0)
         self.solution: QpSolution | None = None
 
     def step(self, x: np.ndarray, r: np.ndarray | float) -> np.ndarray:
@@ -433,16 +480,8 @@ class ConstrainedMpc:
 
     def _step_incremental(self, xi: np.ndarray, r: np.ndarray | float) -> np.ndarray:
         base = self.unconstrained
-        y_free = base.f @ xi
-        moves = self._gain @ (_stack_reference(r, base.n_p, base.c.shape[0]) - y_free)
-        low, high = self._bounds(self._u_prev, y_free)
-        gamma = np.concatenate([high[self._use_high], -low[self._use_low]])
-        multipliers, sweeps, converged = _hildreth_dual(self._p, gamma - self._m @ moves, self.max_sweeps, self.tol)
-        moves = moves - self._h_inv_mt @ multipliers
-        self.solution = QpSolution(moves, multipliers, sweeps, converged)
-        m = self.u_min.size
-        du = np.clip(moves[:m], low[:m], high[:m])
-        self._u_prev = np.clip(self._u_prev + du, self.u_min, self.u_max)
+        reference = _stack_reference(r, base.n_p, base.c.shape[0])
+        self._u_prev, self.solution = self._qp.solve(self._u_prev, base.f @ xi, reference)
         return self._u_prev.copy()
 
 
