@@ -24,12 +24,18 @@ Notebook ``mpc/uhpc.ipynb``: :class:`UnrestrictedHorizonController` predicts a
 single output, ``N`` samples ahead, from a model with noise polynomial ``C``, and
 computes a single move with one division.
 
+Notebooks ``mpc/mpc_pso.ipynb``, ``mpc/mpc_cuckoo_search.ipynb`` and
+``mpc/mpc_differential_evolution.ipynb``: :class:`MpcTuningCost` turns horizons
+and weights into one number, from requirements on the closed loop, to be
+minimized by :mod:`control_algorithms.metaheuristics`.
+
 Conventions: ``A (n, n)``, ``B (n, m)``, ``C (p, n)``, output weight ``Q (p, p)``,
 move weight ``R (m, m)``. Stacked vectors go sample by sample.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -40,6 +46,7 @@ from control_algorithms.lqr import incremental_model
 
 __all__ = [
     "ConstrainedMpc",
+    "MpcTuningCost",
     "OutputFeedbackMpc",
     "QpSolution",
     "StateSpaceMpc",
@@ -643,3 +650,124 @@ class UnrestrictedHorizonController:
         controller = RstController(self.r_poly, self.s_poly, self.t_poly, self.u_min, self.u_max, ts, ao_poly=self._c)
         controller.reset(u0=self._u_start)
         return controller
+
+
+class MpcTuningCost:
+    """One number for a tuning of :class:`StateSpaceMpc`, computed on the closed loop.
+
+    A tuning is ``x = [n_p, n_c, log10 r_1..r_m, log10 q_2..q_p]`` (``q_1 = 1``:
+    only ratios of weights matter). The horizons are rounded and ``n_c`` is
+    limited to ``n_p``. With a unit reference step on one output at a time,
+
+    ``J = t_s + 0.2 [M - overshoot]_+ + 5 [S - sensitivity]_+ + w_u V``
+
+    where ``t_s`` is the time in seconds after which every output stays within
+    2 % of its reference, ``M`` the overshoot of the stepped output in %, ``S`` the peak of the input
+    sensitivity (largest singular value; the distance to the critical point is
+    ``1/S`` for one input) and ``V`` the total variation of the inputs. The worst
+    reference channel counts and, with several plants, the worst plant. An
+    unstable loop costs ``1000`` times its spectral radius.
+
+    Parameters
+    ----------
+    plants : sequence of (A, B, C)
+        The controller is designed on the first one and evaluated on all of them,
+        with the same states measured.
+    ts : float
+        Sampling period in seconds.
+    steps : int
+        Samples simulated; must cover the settling time.
+    overshoot : float
+        Overshoot allowed, in %.
+    sensitivity : float
+        Sensitivity peak allowed.
+    variation_weight : float
+        ``w_u``.
+    """
+
+    def __init__(
+        self,
+        plants: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray]],
+        ts: float,
+        steps: int = 300,
+        overshoot: float = 2.0,
+        sensitivity: float = 1.4,
+        variation_weight: float = 0.02,
+    ) -> None:
+        self.plants = [tuple(np.atleast_2d(np.asarray(v, dtype=float)) for v in plant) for plant in plants]
+        self.ts, self.steps = ts, steps
+        self.overshoot, self.sensitivity, self.variation_weight = overshoot, sensitivity, variation_weight
+        self._z = np.exp(1j * np.pi * np.logspace(-3, 0, 120))
+        self._models = []
+        for a, b, c in self.plants:
+            a_aug, b_aug = incremental_model(a, b, c)
+            eye = np.eye(a_aug.shape[0])
+            self._models.append((a_aug, b_aug, np.stack([np.linalg.solve(z * eye - a_aug, b_aug) for z in self._z])))
+
+    def tuning(self, x: np.ndarray) -> tuple[int, int, np.ndarray, np.ndarray]:
+        """``n_p, n_c, Q, R`` described by one vector."""
+        x = np.asarray(x, dtype=float).ravel()
+        m, p = self.plants[0][1].shape[1], self.plants[0][2].shape[0]
+        if x.size != 1 + m + p:
+            raise ValueError(f"x must have {1 + m + p} entries.")
+        n_p = max(1, int(np.rint(x[0])))
+        n_c = min(max(1, int(np.rint(x[1]))), n_p)
+        return n_p, n_c, np.diag(np.concatenate([[1.0], 10.0 ** x[2 + m :]])), np.diag(10.0 ** x[2 : 2 + m])
+
+    def controller(self, x: np.ndarray) -> StateSpaceMpc:
+        """The controller described by one vector."""
+        n_p, n_c, q, r = self.tuning(x)
+        return StateSpaceMpc.design(*self.plants[0], n_p, n_c, q, r)
+
+    def indices(self, gains: np.ndarray, plant: int = 0) -> dict[str, np.ndarray]:
+        """Closed-loop indices of a batch of gains ``K``, shape (L, m, n + p), on one plant.
+
+        Returns
+        -------
+        dict
+            ``settling`` [s], ``overshoot`` [%], ``sensitivity``, ``variation`` and
+            ``radius`` (spectral radius), each of shape (L,).
+        """
+        a, b, transfer = self._models[plant]
+        gains = np.asarray(gains, dtype=float)
+        size, p = gains.shape[0], self.plants[plant][2].shape[0]
+        closed = a - b @ gains
+        radius = np.max(np.abs(np.linalg.eigvals(closed)), axis=1)
+        stable = np.nonzero(radius < 1.0)[0]
+        out = {name: np.full(size, np.inf) for name in ("settling", "overshoot", "sensitivity", "variation")}
+        out["radius"] = radius
+        if stable.size == 0:
+            return out
+        k, closed = gains[stable], closed[stable]
+        k_y = k[:, :, -p:]                                                      # gain on the reference
+        xi = np.zeros((stable.size, a.shape[0], p))                             # one column per reference channel
+        error, moves = np.zeros((self.steps, stable.size, p, p)), np.zeros((self.steps, *k_y.shape))
+        for i in range(self.steps):
+            moves[i] = k_y - k @ xi
+            xi = closed @ xi + b @ k_y
+            error[i] = xi[:, -p:] - np.eye(p)
+        outside = np.any(np.abs(error) > 0.02, axis=(2, 3))
+        last = np.where(outside.any(axis=0), self.steps - np.argmax(outside[::-1], axis=0), 0)
+        out["settling"][stable] = (last + 1) * self.ts
+        own = np.max(np.diagonal(error, axis1=2, axis2=3), axis=(0, 2))
+        out["overshoot"][stable] = 100.0 * np.maximum(own, 0.0)
+        out["variation"][stable] = np.max(np.sum(np.abs(moves), axis=(0, 2)), axis=1)
+        returned = np.eye(b.shape[1]) + k[:, None] @ transfer[None]             # I + K (zI - A)^-1 B
+        out["sensitivity"][stable] = 1.0 / np.min(np.linalg.svd(returned, compute_uv=False)[..., -1], axis=1)
+        return out
+
+    def from_gains(self, gains: np.ndarray) -> np.ndarray:
+        """Cost ``J`` of a batch of gains, shape (L, m, n + p): the worst plant counts."""
+        worst = np.zeros(len(gains))
+        for plant in range(len(self.plants)):
+            index = self.indices(gains, plant)
+            with np.errstate(invalid="ignore"):
+                value = index["settling"] + 0.2 * np.maximum(index["overshoot"] - self.overshoot, 0.0)
+                value += 5.0 * np.maximum(index["sensitivity"] - self.sensitivity, 0.0)
+                value += self.variation_weight * index["variation"]
+            worst = np.maximum(worst, np.where(index["radius"] < 1.0, value, 1000.0 * index["radius"]))
+        return worst
+
+    def __call__(self, x: np.ndarray) -> np.ndarray:
+        """Cost of each row of ``x``, shape (L, 1 + m + p); shape (L,)."""
+        return self.from_gains(np.stack([self.controller(row).k_gain for row in np.atleast_2d(x)]))
