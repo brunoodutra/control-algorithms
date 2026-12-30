@@ -703,6 +703,7 @@ class MpcTuningCost:
             a_aug, b_aug = incremental_model(a, b, c)
             eye = np.eye(a_aug.shape[0])
             self._models.append((a_aug, b_aug, np.stack([np.linalg.solve(z * eye - a_aug, b_aug) for z in self._z])))
+        self._f = self._phi = np.zeros((0, 0))                                  # longest prediction matrices so far
 
     def tuning(self, x: np.ndarray) -> tuple[int, int, np.ndarray, np.ndarray]:
         """``n_p, n_c, Q, R`` described by one vector."""
@@ -718,6 +719,19 @@ class MpcTuningCost:
         """The controller described by one vector."""
         n_p, n_c, q, r = self.tuning(x)
         return StateSpaceMpc.design(*self.plants[0], n_p, n_c, q, r)
+
+    def _gain(self, x: np.ndarray) -> np.ndarray:
+        """Gain of :meth:`controller`, from slices of prediction matrices that are computed once."""
+        n_p, n_c, q, r = self.tuning(x)
+        a, b, _ = self._models[0]
+        m, p = r.shape[0], q.shape[0]
+        if self._f.shape[0] < p * n_p or self._phi.shape[1] < m * n_c:
+            longest = max(n_p, self._f.shape[0] // p)
+            c_aug = np.hstack([np.zeros((p, a.shape[0] - p)), np.eye(p)])
+            self._f, self._phi = prediction_matrices(a, b, c_aug, longest, max(n_c, self._phi.shape[1] // m))
+        f, phi = self._f[: p * n_p], self._phi[: p * n_p, : m * n_c]
+        weighted = phi.T * np.tile(np.diag(q), n_p)
+        return np.linalg.solve(weighted @ phi + np.diag(np.tile(np.diag(r), n_c)), weighted @ f)[:m]
 
     def indices(self, gains: np.ndarray, plant: int = 0) -> dict[str, np.ndarray]:
         """Closed-loop indices of a batch of gains ``K``, shape (L, m, n + p), on one plant.
@@ -770,4 +784,4 @@ class MpcTuningCost:
 
     def __call__(self, x: np.ndarray) -> np.ndarray:
         """Cost of each row of ``x``, shape (L, 1 + m + p); shape (L,)."""
-        return self.from_gains(np.stack([self.controller(row).k_gain for row in np.atleast_2d(x)]))
+        return self.from_gains(np.stack([self._gain(row) for row in np.atleast_2d(x)]))

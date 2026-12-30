@@ -113,6 +113,15 @@ def test_tuning_vector_is_rounded_and_repaired() -> None:
         cost.tuning([5, 2])
 
 
+def test_cost_uses_the_gain_of_the_controller() -> None:
+    p, rng = quanser_2dof(), np.random.default_rng(0)
+    cost = MpcTuningCost([(p.A, p.B, p.C)], 0.05, steps=100)
+    x = np.column_stack([rng.uniform(2, 40, 20), rng.uniform(1, 12, 20), rng.uniform(-3, 1, (20, 3))])
+    direct = cost.from_gains(np.stack([cost.controller(row).k_gain for row in x]))
+    np.testing.assert_allclose(cost(x), direct, rtol=1e-8)
+    np.testing.assert_allclose(cost(x[::-1])[::-1], direct, rtol=1e-8)
+
+
 @pytest.mark.parametrize("plant", ["servo", "helicopter"])
 def test_indices_match_a_simulation_of_the_controller(plant: str) -> None:
     a, b, c = _servo() if plant == "servo" else (quanser_2dof().A, quanser_2dof().B, quanser_2dof().C)
